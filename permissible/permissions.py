@@ -9,7 +9,7 @@ import logging
 from typing import TYPE_CHECKING, Type
 
 from django.http import Http404
-from rest_framework import permissions
+from rest_framework import exceptions, permissions
 
 from permissible.utils.views import CheckViewConfigMixin, make_context_from_request
 
@@ -45,6 +45,9 @@ class PermissiblePerms(CheckViewConfigMixin, permissions.DjangoModelPermissions)
         All permissions checks (including this) must pass for permission to
         be granted.
         """
+
+        if getattr(view, "action_map", None) and view.action is None:  # unmapped
+            raise exceptions.MethodNotAllowed(request.method)
 
         # Workaround to ensure DjangoModelPermissions are not applied to the
         # root view when using DefaultRouter. Must run before `_queryset()`,

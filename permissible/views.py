@@ -63,8 +63,7 @@ class PermDomainViewSetMixin:
 class PermDomainMemberViewSetMixin:
     """For a `PermDomainMember` viewset: list/retrieve/update only."""
 
-    # Not `http_method_not_allowed`: permission checks in `initial()` deny an
-    # unmapped method (`action is None`) with 403 before that could run.
+    # Not `http_method_not_allowed`: `initial()`'s permission check 405s first.
     def initial(self, request, *args, **kwargs):
         if self.action is None and request.method == "DELETE" and kwargs:
             domain = self.get_queryset().model.get_domain_field().name
