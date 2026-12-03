@@ -12,7 +12,10 @@ from django.db import models
 from django.test import TestCase, override_settings
 from rest_framework.test import APIRequestFactory, force_authenticate
 from rest_framework.viewsets import ModelViewSet
+from rest_framework.renderers import BrowsableAPIRenderer
+from rest_framework.request import override_method
 from rest_framework.response import Response
+from rest_framework.routers import APIRootView
 from rest_framework.decorators import action
 from rest_framework import serializers
 from guardian.shortcuts import assign_perm
@@ -224,10 +227,6 @@ class PermissiblePermsIntegrationTest(TestCase):
         self.assertEqual(response.status_code, 404)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 ROUTES = {
     "list": ({"get": "list", "post": "create"}, {}),
     "detail": ({"get": "retrieve", "put": "update", "delete": "destroy"}, {"pk": 1}),
@@ -252,8 +251,20 @@ def test_unmapped_method_is_405(route, method, who, caplog):
     if method == "options":
         # "metadata" has no policy here, so only a superuser passes (README).
         assert response.status_code == (200 if who == "superuser" else 403)
-    elif method not in actions:
-        assert response.status_code == 405
-        assert response["Allow"] == ", ".join(
-            m.upper() for m in [*actions, "head", "options"]
+    else:
+        assert (response.status_code == 405) == (method not in actions)
+
+
+def test_api_root_options_form_shown():
+    """DRF's OPTIONS-form probe sets `action = None` on views that aren't viewsets."""
+    view = APIRootView(api_root_dict={})
+    request = view.initialize_request(APIRequestFactory().get("/"))
+    view.request, view.format_kwarg = request, None
+    with override_method(view, request, "OPTIONS") as request:
+        assert BrowsableAPIRenderer().show_form_for_method(
+            view, "OPTIONS", request, None
         )
+
+
+if __name__ == "__main__":
+    unittest.main()

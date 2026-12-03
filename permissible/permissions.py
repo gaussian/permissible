@@ -46,7 +46,7 @@ class PermissiblePerms(CheckViewConfigMixin, permissions.DjangoModelPermissions)
         be granted.
         """
 
-        if getattr(view, "action", "") is None:  # viewset route lacks the method
+        if getattr(view, "action_map", None) and view.action is None:  # unmapped
             raise exceptions.MethodNotAllowed(request.method)
 
         # Workaround to ensure DjangoModelPermissions are not applied to the
