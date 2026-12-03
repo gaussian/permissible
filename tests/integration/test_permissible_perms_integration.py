@@ -5,12 +5,17 @@ This tests full permission checking functionality without mocks.
 
 import unittest
 
+import pytest
+
 from django.contrib.auth import get_user_model
 from django.db import models
 from django.test import TestCase, override_settings
-from rest_framework.test import APIRequestFactory
+from rest_framework.test import APIRequestFactory, force_authenticate
 from rest_framework.viewsets import ModelViewSet
+from rest_framework.renderers import BrowsableAPIRenderer
+from rest_framework.request import override_method
 from rest_framework.response import Response
+from rest_framework.routers import APIRootView
 from rest_framework.decorators import action
 from rest_framework import serializers
 from guardian.shortcuts import assign_perm
@@ -220,6 +225,45 @@ class PermissiblePermsIntegrationTest(TestCase):
         request.user = self.regular_user
         response = view(request, pk=self.owned_obj.pk)
         self.assertEqual(response.status_code, 404)
+
+
+ROUTES = {
+    "list": ({"get": "list", "post": "create"}, {}),
+    "detail": ({"get": "retrieve", "put": "update", "delete": "destroy"}, {"pk": 1}),
+    "extra": ({"get": "custom_action"}, {"pk": 1}),
+}
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("who", ["anonymous", "user", "superuser"])
+@pytest.mark.parametrize("method", ["post", "put", "patch", "delete", "options"])
+@pytest.mark.parametrize("route", ROUTES)
+def test_unmapped_method_is_405(route, method, who, caplog):
+    """An unmapped method is a 405, whoever asks, with no action=None warning."""
+    actions, kwargs = ROUTES[route]
+    user = None
+    if who != "anonymous":
+        user = get_user_model().objects.create_user(who, is_superuser=who != "user")
+    request = getattr(APIRequestFactory(), method)("/x/")
+    force_authenticate(request, user)
+    response = TestModelViewSet.as_view(dict(actions))(request, **kwargs)
+    assert "action=None" not in caplog.text
+    if method == "options":
+        # "metadata" has no policy here, so only a superuser passes (README).
+        assert response.status_code == (200 if who == "superuser" else 403)
+    else:
+        assert (response.status_code == 405) == (method not in actions)
+
+
+def test_api_root_options_form_shown():
+    """DRF's OPTIONS-form probe sets `action = None` on views that aren't viewsets."""
+    view = APIRootView(api_root_dict={})
+    request = view.initialize_request(APIRequestFactory().get("/"))
+    view.request, view.format_kwarg = request, None
+    with override_method(view, request, "OPTIONS") as request:
+        assert BrowsableAPIRenderer().show_form_for_method(
+            view, "OPTIONS", request, None
+        )
 
 
 if __name__ == "__main__":
