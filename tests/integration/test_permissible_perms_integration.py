@@ -5,10 +5,12 @@ This tests full permission checking functionality without mocks.
 
 import unittest
 
+import pytest
+
 from django.contrib.auth import get_user_model
 from django.db import models
 from django.test import TestCase, override_settings
-from rest_framework.test import APIRequestFactory
+from rest_framework.test import APIRequestFactory, force_authenticate
 from rest_framework.viewsets import ModelViewSet
 from rest_framework.response import Response
 from rest_framework.decorators import action
@@ -224,3 +226,34 @@ class PermissiblePermsIntegrationTest(TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+ROUTES = {
+    "list": ({"get": "list", "post": "create"}, {}),
+    "detail": ({"get": "retrieve", "put": "update", "delete": "destroy"}, {"pk": 1}),
+    "extra": ({"get": "custom_action"}, {"pk": 1}),
+}
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("who", ["anonymous", "user", "superuser"])
+@pytest.mark.parametrize("method", ["post", "put", "patch", "delete", "options"])
+@pytest.mark.parametrize("route", ROUTES)
+def test_unmapped_method_is_405(route, method, who, caplog):
+    """An unmapped method is a 405, whoever asks, with no action=None warning."""
+    actions, kwargs = ROUTES[route]
+    user = None
+    if who != "anonymous":
+        user = get_user_model().objects.create_user(who, is_superuser=who != "user")
+    request = getattr(APIRequestFactory(), method)("/x/")
+    force_authenticate(request, user)
+    response = TestModelViewSet.as_view(dict(actions))(request, **kwargs)
+    assert "action=None" not in caplog.text
+    if method == "options":
+        # "metadata" has no policy here, so only a superuser passes (README).
+        assert response.status_code == (200 if who == "superuser" else 403)
+    elif method not in actions:
+        assert response.status_code == 405
+        assert response["Allow"] == ", ".join(
+            m.upper() for m in [*actions, "head", "options"]
+        )
