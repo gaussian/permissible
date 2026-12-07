@@ -3,10 +3,13 @@
 ## Unreleased
 
 - `PermDef(obj_path=...)` may run into a `JSONField`: after any foreign keys, a
-  JSON field name is followed by keys, and the value at the last key is the
-  integer id of an object of the model `model_label` names (`model_label` is now
-  allowed with any `obj_path`). Any other value names no object, so a malformed
-  one cannot fail the list query on PostgreSQL. JSON sent as form data is parsed.
+  JSON field name is followed by keys (not array indexes), and the value at the
+  last key is the id of an object of the model `model_label` names (`model_label`
+  is now allowed with any `obj_path`; a foreign-key path must lead to that model).
+  An integer id may be a number or digits; a UUID may be in any case, with or
+  without hyphens. Any other value names no object, so a malformed one cannot
+  fail the list query on PostgreSQL. A JSON field sent as form data is parsed
+  when `make_obj_from_data` builds the object to check, as DRF parses it.
 - `obj_path` may be a sequence of paths: the first path with an id is the one
   checked (precedence, not OR). A list uses `Coalesce` of the paths. A plain
   string behaves as before.
@@ -15,9 +18,8 @@
   `obj_path` named no object; it now keeps them, as `check_obj` always has (even
   with `short_perm_codes=None`). If you relied on lists hiding those rows, add an
   explicit filter.
-- With `allow_blank=True`, a path naming an object that no longer exists, or a
-  malformed id (e.g. `{"target": "abc"}` in request data, which used to raise),
-  counts as blank, in `check_obj` and lists alike. For this `check_obj` looks the object
+- With `allow_blank=True`, a path naming an object that no longer exists counts
+  as blank, in `check_obj` and lists alike. For this `check_obj` looks the object
   up: one query, only with `allow_blank=True`. Without it, `check_obj` does no
   lookup, as before, so for `p([])` and superusers it still passes a deleted
   object that the list drops.

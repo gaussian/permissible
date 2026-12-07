@@ -242,9 +242,11 @@ shortcut. Also, `admin.PermissibleObjectAssignMixin` extends the
       (For instance if you want to check a related parent object to determine whether
       the user has access to the child object. This is critical for PermDomain behavior.)
         - After any foreign keys, the path may run into a `JSONField` and on through
-          its keys (e.g. "batch.meta.execution.root"): the value at the last key is
-          the integer id of an object of the model `model_label` names. Anything
-          else there (a missing key, `"1abc"`, `true`, `""`) names no object.
+          its keys, not array indexes (e.g. "batch.meta.execution.root"): the value
+          at the last key is the id of an object of the model `model_label` names.
+          An integer id may be a number or digits; a UUID may be in any case, with
+          or without hyphens. Anything else there (a missing key, `"1abc"`, `true`,
+          `""`) names no object.
         - It may also be a sequence of paths. The first path with an id is the one
           checked, even if its object is gone: precedence, not OR. E.g.
           `p(["view"], ("meta.execution.root", "batch.root"), model_label="app.Root")`
@@ -260,7 +262,8 @@ shortcut. Also, `admin.PermissibleObjectAssignMixin` extends the
     - `model_label`: A fully qualified model label to use a different model class
       for checks. Required if the `obj_path` points to the context
       (e.g. `obj_path="_context.team_id"`, to check permissions based on what is
-      inside the request object), or runs into a JSON field.
+      inside the request object), or runs into a JSON field. With foreign-key
+      paths it may be given, and they must lead to that model.
 - PermDef objects can be combined with each other, either with `|` or `&` - e.g.
   `PermDef(["view"]) | PermDef(["custom_perm"])`. In lists the children's
   filters combine into one WHERE, so the result still takes `.filter()`,
