@@ -1,9 +1,6 @@
-import json
-from contextlib import suppress
 from typing import Any, Optional, Type, Union
 
 from django.db import models
-from django.http import QueryDict
 
 
 class LazyModelResolverMixin(object):
@@ -153,11 +150,6 @@ class LazyModelResolverMixin(object):
                 * The final attribute "team" yields final_model_class and final_attname.
                 * root_query_path becomes "chainer__team_id".
                 * DB hit will be needed.
-
-        - Chain into a JSON field, "batch.meta.execution.root":
-                * The names after the JSON field ("meta") are keys inside its value.
-                * Returns final_model_class None, fk_path "batch", json_field (meta)
-                  and json_keys ["execution", "root"].
         """
         chain = attr_key.split(".")
         current_model = cls
@@ -170,18 +162,8 @@ class LazyModelResolverMixin(object):
             if i == 0:
                 # Save the first field as the root field for later reference.
                 root_field = field
-            if isinstance(field, models.JSONField):
-                assert chain[i + 1 :] and not any(
-                    key.lstrip("+-").isdecimal() for key in chain[i + 1 :]
-                ), (
-                    f"JSON field {attr} in {attr_key} must be followed by keys, not indexes"
-                )
-                return {
-                    "final_model_class": None,
-                    "fk_path": ".".join(chain[:i]),
-                    "json_field": field,
-                    "json_keys": chain[i + 1 :],
-                }
+            if isinstance(field, models.JSONField):  # the rest are keys in its value
+                return {"final_model_class": None, "json_at": i}
             # Move to the related model for the next attribute in the chain.
             current_model = field.related_model
 
@@ -246,17 +228,11 @@ class LazyModelResolverMixin(object):
         valid_dict_key_to_field_name.update(
             {f.attname: f.attname for f in valid_fields}
         )
-        form = isinstance(obj_dict, QueryDict)
         obj_dict = {
             valid_dict_key_to_field_name[f]: v
             for f, v in obj_dict.items()
             if f in valid_dict_key_to_field_name
         }
-        # Form data carries a JSON field as text, which DRF parses: so do we
-        for f in valid_fields:
-            if form and isinstance(f, models.JSONField) and f.attname in obj_dict:
-                with suppress(ValueError):
-                    obj_dict[f.attname] = json.loads(obj_dict[f.attname])
         obj = cls(**obj_dict)
         if obj_dict.get("id"):
             obj._state.adding = False

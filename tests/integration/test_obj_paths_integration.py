@@ -46,13 +46,6 @@ class PathUuidTarget(PermissibleMixin, models.Model):
         app_label = "tests"
 
 
-class PathUuidChild(PathUuidTarget):
-    """Multi-table inheritance: its pk is a one-to-one link to a UUID pk."""
-
-    class Meta:
-        app_label = "tests"
-
-
 # The FKs to PathTarget have no constraint, so a deleted target leaves its id behind.
 def _target_fk():
     return models.ForeignKey(
@@ -221,29 +214,6 @@ def test_visible(items, user, perm, seen):
     assert visible(perm, user) == seen
 
 
-@pytest.mark.parametrize(
-    "perm, match",
-    [
-        (p(["view"], "meta.execution.root"), "model_label"),
-        (p(["view"], "meta", model_label=TARGET), "followed by keys"),
-        (p(["view"], "meta.roots.0", model_label=TARGET), "not indexes"),
-        (p(["view"], "batch", model_label=TARGET), "tests.PathTarget"),
-        (p(["view"], ["target", "batch"]), "tests.PathTarget"),
-    ],
-)
-def test_misconfigured_path(items, user, perm, match):
-    with pytest.raises(AssertionError, match=match):
-        perm.filter_queryset(PathItem.objects.all(), user)
-    with pytest.raises(AssertionError, match=match):
-        perm.check_obj(PathItem.objects.get(name="batch"), user)
-
-
-@pytest.mark.parametrize("path", [("_context.target_id",), ["target", "_context.x"]])
-def test_context_path_is_not_in_a_sequence(path):
-    with pytest.raises(AssertionError, match="_context"):
-        p(["view"], path, model_label=TARGET)
-
-
 def test_model_label_needs_obj_path_in_check_obj(items, user):
     with pytest.raises(AssertionError, match="model_label"):
         p(["view"], model_label=TARGET).check_obj(PathItem.objects.first(), user)
@@ -254,18 +224,39 @@ def test_check_global_with_paths(user):
     assert p(["view"], ["target", "batch.target"]).check_global(PathItem, user)
 
 
-@pytest.mark.parametrize("model", [PathUuidTarget, PathUuidChild])
-def test_json_path_to_uuid_pk(user, model):
-    granted, other = (model.objects.create() for _ in "ab")
-    assign_short_perms(["view"], user, granted)
-    for name, value in [
-        ("plain", str(granted.pk)),
-        ("upper", str(granted.pk).upper()),
-        ("other", str(other.pk)),
+def test_json_ids_are_integers(items, user):
+    perm = p(["view"], "meta.execution.root", model_label="tests.PathUuidTarget")
+    with pytest.raises(AssertionError, match="integers"):
+        perm.check_obj(PathItem.objects.first(), user)
+
+
+# R1: a value that is not a well-formed integer id names no object, in lists and
+# checks alike (PostgreSQL failed the whole list on one; SQLite matched "1abc" to 1)
+@pytest.mark.parametrize("allow_blank", [False, True])
+def test_malformed_json_id_is_blank(targets, user, allow_blank):
+    granted, _, _ = targets
+    for name, root in [
+        ("text", str(granted)),
+        ("prefix", f"{granted}abc"),
+        ("true", True),
+        ("float", granted + 0.5),
+        ("empty", ""),
+        ("list", [granted]),
     ]:
-        PathItem.objects.create(name=name, meta={"execution": {"root": value}})
-    perm = p(["view"], "meta.execution.root", model_label=model._meta.label)
-    assert visible(perm, user) == {"plain", "upper"}
+        PathItem.objects.create(name=name, meta={"root": root}, target_id=granted)
+    perm = p(["view"], "meta.root", model_label=TARGET, allow_blank=allow_blank)
+    blank = {"prefix", "true", "float", "empty", "list"}
+    assert visible(perm, user) == {"text"} | (blank if allow_blank else set())
+    # ...so the next path is checked
+    perm = p(["view"], ("meta.root", "target"), model_label=TARGET)
+    assert visible(perm, user) == {"text"} | blank
+
+
+# R4: a malformed foreign-key id in request data is blank, not a 500
+def test_malformed_fk_id_is_blank(user):
+    (obj,) = PathItem.make_objs_from_data({"name": "new", "target": "abc"})
+    assert p(["view"], "target", allow_blank=True).check_obj(obj, user)
+    assert not p(["view"], "target").check_obj(obj, user)
 
 
 def test_json_keys_in_order(targets, user):

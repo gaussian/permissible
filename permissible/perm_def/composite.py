@@ -8,7 +8,6 @@ from operator import or_
 from typing import Iterable, Optional, Type
 
 from django.contrib.auth.models import PermissionsMixin
-from django.db.models.query import EmptyQuerySet
 
 from .base import BasePermDef, BasePermDefObj
 
@@ -117,26 +116,22 @@ class CompositePermDef(BasePermDef):
 
     def filter_queryset(self, queryset, user, context=None):
         """
-        Filter a queryset down to the objects permitted by this CompositePermDef,
-        in one WHERE: AND filters by each child in turn, OR combines the
-        children's querysets with `|`.
+        Filter a queryset down to the objects permitted by this CompositePermDef.
+        Combines child PermDefs using logical AND or OR, in one WHERE.
         """
         # Safety check: if no child perm_defs, just return none()
         if not self.perm_defs:
             return queryset.none()
 
         if self.operator == "or":
-            return reduce(
-                or_,
-                (
-                    d.filter_queryset(queryset, user, context=context)
-                    for d in self.perm_defs
-                ),
+            children = (
+                d.filter_queryset(queryset, user, context) for d in self.perm_defs
             )
+            return reduce(or_, children)
         for perm_def in self.perm_defs:
             queryset = perm_def.filter_queryset(queryset, user, context=context)
             # Stop at an empty child, as check_obj does: the rest may rely on it
-            if isinstance(queryset, EmptyQuerySet):
+            if queryset.query.is_empty():
                 break
         return queryset
 
