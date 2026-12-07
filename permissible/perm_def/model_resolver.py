@@ -150,6 +150,11 @@ class LazyModelResolverMixin(object):
                 * The final attribute "team" yields final_model_class and final_attname.
                 * root_query_path becomes "chainer__team_id".
                 * DB hit will be needed.
+
+        - Chain into a JSON field, "batch.meta.execution.root":
+                * The names after the JSON field ("meta") are keys inside its value.
+                * Returns final_model_class None, fk_path ["batch"], json_field (meta),
+                  json_keys ["execution", "root"] and full_query_path "batch__meta".
         """
         chain = attr_key.split(".")
         current_model = cls
@@ -162,6 +167,18 @@ class LazyModelResolverMixin(object):
             if i == 0:
                 # Save the first field as the root field for later reference.
                 root_field = field
+            if isinstance(field, models.JSONField):
+                assert i < len(chain) - 1, (
+                    f"JSON field {attr} in {attr_key} must be followed by keys"
+                )
+                return {
+                    "final_model_class": None,
+                    "root_field": root_field,
+                    "full_query_path": "__".join(chain[: i + 1]),
+                    "fk_path": chain[:i],
+                    "json_field": field,
+                    "json_keys": chain[i + 1 :],
+                }
             # Move to the related model for the next attribute in the chain.
             current_model = field.related_model
 

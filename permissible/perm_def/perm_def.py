@@ -4,14 +4,23 @@ Author: Kut Akdogan & Gaussian Holdings, LLC. (2016-)
 """
 
 import logging
-from typing import Any, Type, Optional, Callable
+from functools import reduce
+from typing import Any, Type, Optional, Callable, Sequence, Union
 
 from django.apps import apps
 from django.contrib.auth.models import PermissionsMixin
+from django.core.exceptions import ValidationError
+from django.db import connections
+from django.db.models import Exists, F, OuterRef, Q, UUIDField, Value
+from django.db.models.fields.json import KeyTextTransform, KeyTransform
+from django.db.models.functions import Cast, Coalesce, Lower, Replace
 
 from .base import BasePermDefObj, BasePermDef
 
 logger = logging.getLogger(__name__)
+
+# Queryset alias for the pk the paths name, when it is not a plain lookup
+OBJ_PK_ALIAS = "_permissible_obj_pk"
 
 
 class PermDef(BasePermDef):
@@ -25,6 +34,9 @@ class PermDef(BasePermDef):
         Define a permission that checks for "view" permission on the object's project's team
         `PermDef(["view"], obj_path="project.team")`
 
+        Define a permission on the block whose id is in a JSON field, else behind a foreign key
+        `PermDef(["view"], ("meta.block_id", "batch.block"), model_label="blocks.Block")`
+
         Define a permission that checks if the object is public
         `PermDef([], global_condition_checker=lambda o, u, c: o.is_public)`
 
@@ -35,7 +47,7 @@ class PermDef(BasePermDef):
     def __init__(
         self,
         short_perm_codes: Optional[list[str]],
-        obj_path: Optional[str] = None,
+        obj_path: Optional[Union[str, Sequence[str]]] = None,
         *,
         obj_filter: Optional[tuple[str, str, Any]] = None,
         global_condition_checker: Optional[Callable[[object, object], bool]] = None,
@@ -49,15 +61,20 @@ class PermDef(BasePermDef):
         input object, excluding the initial class (e.g. "survey.project.team" for a Question
         model). If not provided, the input object will be used. If the first element is "_context",
         then we will try to get the object from the context that is also provided to the check.
+        After any foreign keys, the path may name a JSONField followed by keys (e.g.
+        "batch.meta.execution.root"): the value at the last key is the id of an object of the
+        model `model_label` names. May also be a sequence of paths: the first path that
+        names an object is the one checked (precedence, not OR).
         :param obj_filter: A tuple of strings for additional filtering on the object in the format of (obj_attr, operator, needed_value)). Needed value can also be a path starting with "_context" to get the value from the context (e.g. ("project_id", "==", "_context.project_id")).
         :param global_condition_checker: A function/str that takes the user and additional
         context, and returns a boolean, which is AND'd with the result of user.has_perms to
         return whether permission is successful.
-        :param allow_blank: If True, the obejct permission will pass if the object is None.
+        :param allow_blank: If True, the object permission will pass if `obj_path` names no
+        object: a null value, or the id of an object that no longer exists. Holds in lists
+        (`filter_queryset`) too.
         :param model_label: A string that is the label of the model to be used in the permission
-        check. If not provided, the model of the input object will be used. This should usually
-        be `None` unless you are checking permissions on a model referenced from the context object
-        (i.e. `obj_path` starts with "_context.").
+        check. If not provided, the model of the input object will be used. Required when
+        `obj_path` starts with "_context." or runs into a JSON field.
         """
         self.short_perm_codes = short_perm_codes
         self.obj_filter = obj_filter
@@ -69,21 +86,22 @@ class PermDef(BasePermDef):
         # (if the first element is "_context", then we will try to get the object
         # from the context when it is provided to the check functions)
         self.obj_path = obj_path
-        self.obj_path_chain = obj_path.split(".") if obj_path else []
+        self.obj_paths = (
+            (obj_path,) if isinstance(obj_path, str) else tuple(obj_path or ())
+        )
+        self.obj_path_chain = obj_path.split(".") if isinstance(obj_path, str) else []
         self.key_to_obj_in_context = None
-        if self.obj_path_chain:
-            if self.obj_path_chain[0] == "_context":
-                assert len(self.obj_path_chain) == 2, (
-                    f"If obj_path starts with '_context', it must have exactly one more key in the chain, got {self.obj_path_chain}"
-                )
-                assert self.model_label, (
-                    "If obj_path starts with '_context', model_label must be provided"
-                )
-                self.key_to_obj_in_context = self.obj_path_chain[1]
-            else:
-                assert not self.model_label, (
-                    "Model label should not be provided if using obj_path but not using _context"
-                )
+        if self.obj_path_chain and self.obj_path_chain[0] == "_context":
+            assert len(self.obj_path_chain) == 2, (
+                f"If obj_path starts with '_context', it must have exactly one more key in the chain, got {self.obj_path_chain}"
+            )
+            assert self.model_label, (
+                "If obj_path starts with '_context', model_label must be provided"
+            )
+            self.key_to_obj_in_context = self.obj_path_chain[1]
+        assert not any(path.startswith("_context.") for path in self.obj_paths[1:]), (
+            "Only a single obj_path may start with '_context'"
+        )
 
     def __repr__(self):
         """
@@ -113,10 +131,8 @@ class PermDef(BasePermDef):
             return False
 
         # Try to get the necessary object class
-        if self.model_label:
-            obj_class = apps.get_model(self.model_label)
-        elif self.obj_path:
-            obj_class = obj_class.get_unretrieved_class(self.obj_path)
+        if self.model_label or self.obj_path:
+            obj_class = self._target_class(obj_class)
 
         # Fail if no object class
         if not obj_class:
@@ -140,12 +156,6 @@ class PermDef(BasePermDef):
         """
 
         assert obj, "Object must be provided to check object permissions"
-
-        # Configuration check
-        if not self.key_to_obj_in_context:
-            assert not self.model_label, (
-                f"Cannot use model label ({self.model_label}) for object permissions check if not using '_context' (in `obj_path`) to get the model PK"
-            )
 
         # Check the "condition checker" (and fail if it does not pass)
         if not self.check_global_condition(user=user, context=context):
@@ -173,9 +183,9 @@ class PermDef(BasePermDef):
                 )
                 return False
 
-        # ...or get by following the attribute path from the input object
+        # ...or get by following the attribute path(s) from the input object
         elif self.obj_path:
-            obj = obj.get_unretrieved(self.obj_path)
+            obj = self._find_obj(obj)
 
         # No object was discovered (i.e. via obj_path or context), which means
         # no more checks are possible. The question is whether to allow or deny...
@@ -212,14 +222,11 @@ class PermDef(BasePermDef):
         # If obj_path is set, we need to change our model class by following the path
         obj_query_path = None
         if self.obj_path and not self.key_to_obj_in_context:
-            # eg obj_path = "survey.project.team" for a Question model
-            chain_information = obj_class.resolve_chain(self.obj_path)
-            # obj_class is the final model in the chain
-            # eg Team for the Question model above
-            obj_class = chain_information["final_model_class"]
-            # Query path is the path from the original object for filtering
-            # eg "survey__project__team_id" for the Question model above
-            obj_query_path = chain_information["full_query_path"]
+            # eg obj_path = "survey.project.team" for a Question model:
+            # obj_class is the final model in the chain (eg Team), and the query
+            # path names its pk from the original object (eg "survey__project__team_id")
+            obj_class = self._target_class(obj_class)
+            queryset, obj_query_path = self._alias_obj_pk(queryset, obj_class)
             # Get the queryset of all objects
             obj_queryset = obj_class.objects.all()
 
@@ -236,13 +243,16 @@ class PermDef(BasePermDef):
         # without doing perm checking (the reason we don't return immediately if
         # the pre-check succeeds is that we may still need to translate the
         # obj_queryset to the original model's queryset)
+        # (with allow_blank, a failed pre-check still lets the blanks through)
         perm_precheck = self._pre_check_perms()
         if perm_precheck is False:
-            return queryset.none()
+            if not (obj_query_path and self.allow_blank):
+                return queryset.none()
+            obj_queryset = obj_queryset.none()
 
         # Pre-check didn't give an auto-success or failure:
         # Filter down to the objects that pass permissions
-        if perm_precheck is None:
+        elif perm_precheck is None:
             perms = obj_class.get_permission_codenames(self.short_perm_codes, True)
             obj_queryset = get_objects_for_user(
                 klass=obj_queryset,
@@ -254,19 +264,122 @@ class PermDef(BasePermDef):
         # If obj_path is set, we need to translate this queryset to the original
         # model's queryset
         if self.obj_path:
-            # Get the queryset of PKs of the objects that pass permissions
-            obj_pks_queryset = obj_queryset.values_list("pk")
-            # Get the query path to the primary key attribute
-            # eg "survey__project__team_id__in" for the Question model above
-            obj_pk_root_query_path = f"{obj_query_path}__in"
             # Filter the original queryset down to the objects that pass permissions
-            queryset = queryset.filter(**{obj_pk_root_query_path: obj_pks_queryset})
+            # eg "survey__project__team_id__in" for the Question model above
+            permitted = Q(**{f"{obj_query_path}__in": obj_queryset.values_list("pk")})
+            # ...or that name no object (null, or an object that no longer exists)
+            if self.allow_blank:
+                permitted |= ~Exists(
+                    obj_class.objects.filter(pk=OuterRef(obj_query_path))
+                )
+            queryset = queryset.filter(permitted)
 
         # Otherwise, we can just return the queryset we were manipulating
         else:
             queryset = obj_queryset
 
         return queryset
+
+    def _target_class(self, obj_class: Type[BasePermDefObj]) -> Type[BasePermDefObj]:
+        """The model of the object the paths name, starting from `obj_class`."""
+        if self.model_label:
+            return apps.get_model(self.model_label)
+        target = obj_class.get_unretrieved_class(self.obj_paths[0])
+        assert target, (
+            f"obj_path {self.obj_paths[0]} runs into a JSON field: model_label must "
+            "name the model whose id it holds"
+        )
+        return target
+
+    def _find_obj(self, obj: BasePermDefObj) -> Optional[BasePermDefObj]:
+        """
+        The object named by the first path that names one, unretrieved; None if no
+        path names one. With allow_blank, also None if it no longer exists; with
+        obj_filter, loaded, as the filter reads its fields.
+        """
+        target = self._target_class(obj.__class__)
+        chains = [self._resolve(obj.__class__, p, target) for p in self.obj_paths]
+        pks = (self._read_pk(obj, path, chain, target) for path, chain in chains)
+        pk = next((pk for pk in pks if pk is not None), None)
+        if pk is None:
+            return None
+        if self.obj_filter:
+            return target.objects.filter(pk=pk).first()
+        if self.allow_blank and not target.objects.filter(pk=pk).exists():
+            return None
+        return target(pk=pk)
+
+    @staticmethod
+    def _resolve(model, path: str, target) -> tuple[str, dict]:
+        """(path, `model.resolve_chain(path)`), once the path is known to lead to `target`."""
+        chain = model.resolve_chain(path)
+        final = chain["final_model_class"]
+        assert (
+            final is None or issubclass(final, target) or issubclass(target, final)
+        ), f"obj_path {path} leads to {final._meta.label}, not {target._meta.label}"
+        return path, chain
+
+    @staticmethod
+    def _read_pk(obj: BasePermDefObj, path: str, chain: dict, target) -> Any:
+        """The pk `path` names on `obj`, or None. Loads no object on the way."""
+        if "json_keys" not in chain:
+            found = obj.get_unretrieved(path)
+            return found.pk if found else None
+
+        # A JSON field (on obj, or on the object its foreign keys lead to)
+        field = chain["json_field"]
+        holder = (
+            obj.get_unretrieved(".".join(chain["fk_path"])) if chain["fk_path"] else obj
+        )
+        if holder is None:
+            return None
+        if holder is obj:
+            value = getattr(obj, field.attname)
+        else:
+            values = holder.__class__.objects.filter(pk=holder.pk)
+            value = values.values_list(field.attname, flat=True).first()
+
+        # Follow the keys; a non-dict on the way is blank
+        for key in chain["json_keys"]:
+            value = value.get(key) if isinstance(value, dict) else None
+        try:
+            return target._meta.pk.to_python(value)
+        except ValidationError:
+            return None
+
+    def _alias_obj_pk(self, queryset, target):
+        """
+        Return (queryset, lookup): a lookup that names, per row of `queryset`, the pk
+        of the `target` object the first path naming one names. A single path through
+        foreign keys is its plain lookup (eg "survey__project__team_id"); otherwise
+        the queryset gets an alias for it.
+        """
+        exprs = []
+        for path in self.obj_paths:
+            _, chain = self._resolve(queryset.model, path, target)
+            if "json_keys" not in chain:
+                exprs.append(chain["full_query_path"])
+                continue
+            *keys, last = chain["json_keys"]
+            value = reduce(
+                lambda e, k: KeyTransform(k, e), keys, chain["full_query_path"]
+            )
+            text = KeyTextTransform(last, value)
+            pk_field = target._meta.pk
+            # Without a native UUID type, a UUID is stored as 32 lowercase hex digits
+            if isinstance(pk_field, UUIDField) and not (
+                connections[queryset.db].features.has_native_uuid_field
+            ):
+                text = Lower(Replace(text, Value("-"), Value("")))
+            exprs.append(Cast(text, pk_field))
+
+        if len(exprs) == 1 and isinstance(exprs[0], str):
+            return queryset, exprs[0]
+        exprs = [F(e) if isinstance(e, str) else e for e in exprs]
+        obj_pk = exprs[0]
+        if len(exprs) > 1:
+            obj_pk = Coalesce(*exprs, output_field=target._meta.pk)
+        return queryset.alias(**{OBJ_PK_ALIAS: obj_pk}), OBJ_PK_ALIAS
 
     def _check_obj_filter(
         self,
@@ -398,7 +511,7 @@ class PermDef(BasePermDef):
         # Obj path is set (i.e. a chain of attributes)...
         if self.obj_path:
             assert obj, "Object must be provided to get object from"
-            return obj.get_unretrieved(self.obj_path)
+            return self._find_obj(obj)
 
         # Getter function is not set - return the original object
         return obj
