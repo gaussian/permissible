@@ -3,6 +3,8 @@
 Author: Kut Akdogan & Gaussian Holdings, LLC. (2016-)
 """
 
+from functools import reduce
+from operator import and_, or_
 from typing import Iterable, Optional, Type
 
 from django.contrib.auth.models import PermissionsMixin
@@ -115,47 +117,21 @@ class CompositePermDef(BasePermDef):
     def filter_queryset(self, queryset, user, context=None):
         """
         Filter a queryset down to the objects permitted by this CompositePermDef.
-        Combines child PermDefs using logical AND or OR.
+        Combines the children's querysets with `&` / `|` (one WHERE), so the result
+        still takes `.filter()`, `.order_by()`, `.count()` and slicing.
         """
         # Safety check: if no child perm_defs, just return none()
         if not self.perm_defs:
             return queryset.none()
 
-        # For AND logic, we can short-circuit if any perm_def returns empty queryset
-        if self.operator == "and":
-            for perm_def in self.perm_defs:
-                # For each perm_def, check if its pre-check would fail
-                # If it's a PermDef with None short_perm_codes, it will always fail
-                if getattr(perm_def, "short_perm_codes", None) is None:
-                    return queryset.none()
-
-                # Also check if global condition would fail (no need to filter then)
-                if hasattr(perm_def, "check_global_condition"):
-                    if not perm_def.check_global_condition(user, context):
-                        return queryset.none()
-
-        # Get filtered querysets from all child PermDefs
-        filtered_querysets = []
-        for perm_def in self.perm_defs:
-            child_qs = perm_def.filter_queryset(queryset, user, context=context)
-            filtered_querysets.append(child_qs)
-
-            # Short circuit for AND: if any queryset is empty, result will be empty
-            if self.operator == "and" and not child_qs.exists():
-                return queryset.none()
-
-        # Combine results based on operator
-        if not filtered_querysets:
-            return queryset.none()
-
-        result = filtered_querysets[0]
-        for qs in filtered_querysets[1:]:
-            if self.operator == "or":
-                result = result.union(qs)
-            else:  # self.operator == "and"
-                result = result.intersection(qs)
-
-        return result
+        # (an empty child, `queryset.none()`, empties `&` and drops out of `|`)
+        return reduce(
+            and_ if self.operator == "and" else or_,
+            (
+                d.filter_queryset(queryset, user, context=context)
+                for d in self.perm_defs
+            ),
+        )
 
     def iter_perm_defs(self) -> Iterable[BasePermDef]:
         """

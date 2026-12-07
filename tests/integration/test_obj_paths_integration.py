@@ -1,12 +1,14 @@
 """
-`obj_path` into JSON fields, sequences of paths and `allow_blank` in lists,
-against a real database.
+`obj_path` into JSON fields, sequences of paths, `allow_blank` in lists, and
+`CompositePermDef.filter_queryset` as one WHERE, against a real database.
 
 Every check compares the list (`filter_queryset`) with the per-object check
 (`check_obj`), so the two cannot drift apart.
 """
 
 import uuid
+from functools import reduce
+from operator import and_, or_
 
 import pytest
 from django.contrib.auth import get_user_model
@@ -233,6 +235,67 @@ def test_obj_filter_on_target_is_not_blank(items, user):
     # The target exists but fails obj_filter: denied, not blank
     perm = p([], "target", obj_filter=("name", "==", "a"), allow_blank=True)
     assert visible(perm, user) == ALL - {"fk_other"}
+
+
+# --- 4. `CompositePermDef.filter_queryset`: one WHERE, same objects as before
+
+BY_FK = p(["view"], "target")
+BY_BATCH = p(["view"], "batch.target")
+NOT_BLANK = p([], obj_filter=("name", "!=", "blank"))
+NO_PERMS = p(None)
+CONDITION_FAILS = p([], global_condition_checker=lambda u, c: False)
+
+
+@pytest.mark.parametrize("op", ["and", "or"])
+@pytest.mark.parametrize(
+    "children",
+    [
+        [BY_FK, NOT_BLANK],
+        [BY_FK, BY_BATCH],
+        [BY_FK, BY_BATCH, NOT_BLANK],
+        [BY_FK, NO_PERMS],
+        [CONDITION_FAILS, BY_BATCH],
+        [NO_PERMS, CONDITION_FAILS],
+    ],
+)
+def test_composite_same_objects_as_before(items, user, op, children):
+    composite = reduce(and_ if op == "and" else or_, children)
+    qs = PathItem.objects.all()
+    parts = [{i.name for i in c.filter_queryset(qs, user)} for c in children]
+    expected = reduce(set.__and__ if op == "and" else set.__or__, parts)
+    assert visible(composite, user) == expected
+
+
+def test_composite_matches_union_and_intersection(items, user):
+    qs = PathItem.objects.all()
+    a, b = (d.filter_queryset(qs, user) for d in (BY_FK, NOT_BLANK))
+    assert set((BY_FK | NOT_BLANK).filter_queryset(qs, user)) == set(a.union(b))
+    assert set((BY_FK & NOT_BLANK).filter_queryset(qs, user)) == set(a.intersection(b))
+
+
+@pytest.mark.parametrize("op", [and_, or_])
+def test_composite_result_is_a_plain_queryset(items, user, op):
+    result = op(BY_FK, NOT_BLANK).filter_queryset(PathItem.objects.all(), user)
+    assert "UNION" not in str(result.query)
+    assert "INTERSECT" not in str(result.query)
+    narrowed = result.filter(name__startswith="f").order_by("-name")
+    assert narrowed.count() == (1 if op is and_ else 4)
+    assert [i.name for i in narrowed[:1]] == (["fk"] if op is and_ else ["fk_other"])
+
+
+def test_nested_composite_under_and(items, user):
+    # An OR composite inside an AND composite
+    composite = (BY_FK | BY_BATCH) & NOT_BLANK
+    assert visible(composite, user) == {"fk", "batch"}
+
+
+def test_composite_of_json_paths(items, user):
+    # Both children alias the pk they name; `&` / `|` keep each child's own
+    by_exec = p(["view"], "meta.execution.root", model_label=TARGET)
+    by_batch = p(["view"], "batch.meta.root", model_label=TARGET)
+    assert visible(by_exec | by_batch, user) == {"exec", "batch"}
+    assert visible(by_exec & by_batch, user) == set()
+    assert visible(by_exec & NOT_BLANK, user) == {"exec"}
 
 
 @pytest.mark.parametrize(
