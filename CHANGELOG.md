@@ -3,18 +3,20 @@
 ## Unreleased
 
 - `PermDef(obj_path=...)` may run into a `JSONField`: after any foreign keys, a
-  JSON field name is followed by keys, and the value at the last key is the id of
-  an object of the model `model_label` names (`model_label` is now allowed with
-  any `obj_path`; a foreign-key path must lead to that model). In lists the value
-  is cast to that model's pk type; on SQLite a UUID is matched in any case and
-  with or without hyphens.
-- `obj_path` may be a sequence of paths: the first path that names an object is
-  the one checked (precedence, not OR). A list uses `Coalesce` of the paths. A
+  JSON field name is followed by keys (not array indexes), and the value at the
+  last key is the id of an object of the model `model_label` names (`model_label`
+  is now allowed with any `obj_path`; a foreign-key path must lead to that model).
+  In lists the value is cast to that model's pk type; on SQLite a UUID is matched
+  in any case and with or without hyphens. A JSON field sent as form data is
+  parsed when `make_obj_from_data` builds the object to check, as DRF parses it.
+- `obj_path` may be a sequence of paths: the first path with a value (not null)
+  is the one checked (precedence, not OR). A list uses `Coalesce` of the paths. A
   plain string behaves as before.
 - **Behavior change, `allow_blank=True` in lists:** `filter_queryset` (and so
   `PermissibleFilter`) now honors `allow_blank`. It used to drop every row whose
-  `obj_path` named no object; it now keeps them, as `check_obj` always has. If you
-  relied on lists hiding those rows, add an explicit filter.
+  `obj_path` named no object; it now keeps them, as `check_obj` always has (even
+  with `short_perm_codes=None`). If you relied on lists hiding those rows, add an
+  explicit filter.
 - With `allow_blank=True`, a path naming an object that no longer exists counts
   as blank, in `check_obj` and lists alike. For this `check_obj` looks the object
   up: one query, only with `allow_blank=True`. Without it, `check_obj` does no
@@ -23,12 +25,12 @@
 - `check_obj` on a path with `obj_filter` loads the object (one query) and runs
   the filter against it; it used to read the defaults of an unretrieved instance,
   so it disagreed with the list.
-- With `allow_blank=True` and `short_perm_codes=None`, a list keeps the blank rows,
-  as `check_obj` does.
-- `CompositePermDef.filter_queryset` combines its children with queryset `&` / `|`
-  (one WHERE), not `intersection()` / `union()`. Same objects; the result now takes
-  `.filter()`, `.order_by()`, `.count()` and slicing, and the `.exists()` query per
-  child of an AND is gone.
+- `CompositePermDef.filter_queryset` filters in one WHERE, not `intersection()` /
+  `union()`: AND filters by each child in turn and stops at an empty one, as
+  `check_obj` does; OR combines the children with queryset `|`. Same objects, but
+  a row can now repeat when a child's `obj_filter` crosses a multi-valued relation
+  (as with a single `PermDef`). The result takes `.filter()`, `.order_by()`,
+  `.count()` and slicing, and the `.exists()` query per child of an AND is gone.
 - Fix: a composite nested in an AND composite, e.g. `(a | b) & c`, listed nothing.
 
 - A method the viewset route does not map gets 405 from `PermissiblePerms.has_permission`, whoever asks, in place of the `action=None` warning and a 401/403. Direct callers passing `action=None` still get the warning.

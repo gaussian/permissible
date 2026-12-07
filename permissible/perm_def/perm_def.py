@@ -4,15 +4,14 @@ Author: Kut Akdogan & Gaussian Holdings, LLC. (2016-)
 """
 
 import logging
-from functools import reduce
 from typing import Any, Type, Optional, Callable, Sequence, Union
 
 from django.apps import apps
 from django.contrib.auth.models import PermissionsMixin
 from django.core.exceptions import ValidationError
 from django.db import connections
-from django.db.models import Exists, F, OuterRef, Q, UUIDField, Value
-from django.db.models.fields.json import KeyTextTransform, KeyTransform
+from django.db.models import Exists, OuterRef, Q, UUIDField, Value
+from django.db.models.fields.json import KeyTextTransform
 from django.db.models.functions import Cast, Coalesce, Lower, Replace
 
 from .base import BasePermDefObj, BasePermDef
@@ -63,8 +62,8 @@ class PermDef(BasePermDef):
         then we will try to get the object from the context that is also provided to the check.
         After any foreign keys, the path may name a JSONField followed by keys (e.g.
         "batch.meta.execution.root"): the value at the last key is the id of an object of the
-        model `model_label` names. May also be a sequence of paths: the first path that
-        names an object is the one checked (precedence, not OR).
+        model `model_label` names. May also be a sequence of paths: the first path with
+        a value (not null) is the one checked (precedence, not OR).
         :param obj_filter: A tuple of strings for additional filtering on the object in the format of (obj_attr, operator, needed_value)). Needed value can also be a path starting with "_context" to get the value from the context (e.g. ("project_id", "==", "_context.project_id")).
         :param global_condition_checker: A function/str that takes the user and additional
         context, and returns a boolean, which is AND'd with the result of user.has_perms to
@@ -99,9 +98,9 @@ class PermDef(BasePermDef):
                 "If obj_path starts with '_context', model_label must be provided"
             )
             self.key_to_obj_in_context = self.obj_path_chain[1]
-        assert not any(path.startswith("_context.") for path in self.obj_paths[1:]), (
-            "Only a single obj_path may start with '_context'"
-        )
+        assert isinstance(obj_path, str) or not any(
+            path.startswith("_context.") for path in self.obj_paths
+        ), "A '_context' obj_path cannot be one of a sequence of paths"
 
     def __repr__(self):
         """
@@ -156,6 +155,9 @@ class PermDef(BasePermDef):
         """
 
         assert obj, "Object must be provided to check object permissions"
+        assert self.obj_path or not self.model_label, (
+            f"model_label ({self.model_label}) needs an obj_path for object checks"
+        )
 
         # Check the "condition checker" (and fail if it does not pass)
         if not self.check_global_condition(user=user, context=context):
@@ -286,19 +288,19 @@ class PermDef(BasePermDef):
             return apps.get_model(self.model_label)
         target = obj_class.get_unretrieved_class(self.obj_paths[0])
         assert target, (
-            f"obj_path {self.obj_paths[0]} runs into a JSON field: model_label must "
-            "name the model whose id it holds"
+            f"obj_path {self.obj_paths[0]} leads to no model (it runs into a JSON "
+            "field, or ends at a non-relation): model_label must name the model"
         )
         return target
 
     def _find_obj(self, obj: BasePermDefObj) -> Optional[BasePermDefObj]:
         """
-        The object named by the first path that names one, unretrieved; None if no
-        path names one. With allow_blank, also None if it no longer exists; with
-        obj_filter, loaded, as the filter reads its fields.
+        The object the first path with a value names, unretrieved; None if no path
+        has one. With allow_blank, also None if it no longer exists; with obj_filter,
+        loaded, as the filter reads its fields.
         """
         target = self._target_class(obj.__class__)
-        chains = [self._resolve(obj.__class__, p, target) for p in self.obj_paths]
+        chains = [(p, self._resolve(obj.__class__, p, target)) for p in self.obj_paths]
         pks = (self._read_pk(obj, path, chain, target) for path, chain in chains)
         pk = next((pk for pk in pks if pk is not None), None)
         if pk is None:
@@ -310,14 +312,14 @@ class PermDef(BasePermDef):
         return target(pk=pk)
 
     @staticmethod
-    def _resolve(model, path: str, target) -> tuple[str, dict]:
-        """(path, `model.resolve_chain(path)`), once the path is known to lead to `target`."""
+    def _resolve(model, path: str, target) -> dict:
+        """`model.resolve_chain(path)`, asserting the path leads to `target`."""
         chain = model.resolve_chain(path)
         final = chain["final_model_class"]
         assert (
             final is None or issubclass(final, target) or issubclass(target, final)
         ), f"obj_path {path} leads to {final._meta.label}, not {target._meta.label}"
-        return path, chain
+        return chain
 
     @staticmethod
     def _read_pk(obj: BasePermDefObj, path: str, chain: dict, target) -> Any:
@@ -327,17 +329,14 @@ class PermDef(BasePermDef):
             return found.pk if found else None
 
         # A JSON field (on obj, or on the object its foreign keys lead to)
-        field = chain["json_field"]
-        holder = (
-            obj.get_unretrieved(".".join(chain["fk_path"])) if chain["fk_path"] else obj
-        )
-        if holder is None:
-            return None
-        if holder is obj:
-            value = getattr(obj, field.attname)
-        else:
+        attname = chain["json_field"].attname
+        if not chain["fk_path"]:
+            value = getattr(obj, attname)
+        elif holder := obj.get_unretrieved(chain["fk_path"]):
             values = holder.__class__.objects.filter(pk=holder.pk)
-            value = values.values_list(field.attname, flat=True).first()
+            value = values.values_list(attname, flat=True).first()
+        else:
+            return None
 
         # Follow the keys; a non-dict on the way is blank
         for key in chain["json_keys"]:
@@ -349,23 +348,21 @@ class PermDef(BasePermDef):
 
     def _alias_obj_pk(self, queryset, target):
         """
-        Return (queryset, lookup): a lookup that names, per row of `queryset`, the pk
-        of the `target` object the first path naming one names. A single path through
-        foreign keys is its plain lookup (eg "survey__project__team_id"); otherwise
-        the queryset gets an alias for it.
+        Return (queryset, lookup), the lookup giving each row's `target` pk: that of
+        the first path that is not null. A single foreign-key path is its plain
+        lookup (eg "survey__project__team_id"); otherwise the queryset gets an alias.
         """
         exprs = []
         for path in self.obj_paths:
-            _, chain = self._resolve(queryset.model, path, target)
+            chain = self._resolve(queryset.model, path, target)
             if "json_keys" not in chain:
                 exprs.append(chain["full_query_path"])
                 continue
-            *keys, last = chain["json_keys"]
-            value = reduce(
-                lambda e, k: KeyTransform(k, e), keys, chain["full_query_path"]
-            )
-            text = KeyTextTransform(last, value)
+            *lookup, last = path.split(".")
+            text = KeyTextTransform(last, "__".join(lookup))
             pk_field = target._meta.pk
+            while pk_field.remote_field:  # a multi-table child's pk is its parent's
+                pk_field = pk_field.target_field
             # Without a native UUID type, a UUID is stored as 32 lowercase hex digits
             if isinstance(pk_field, UUIDField) and not (
                 connections[queryset.db].features.has_native_uuid_field
@@ -375,7 +372,6 @@ class PermDef(BasePermDef):
 
         if len(exprs) == 1 and isinstance(exprs[0], str):
             return queryset, exprs[0]
-        exprs = [F(e) if isinstance(e, str) else e for e in exprs]
         obj_pk = exprs[0]
         if len(exprs) > 1:
             obj_pk = Coalesce(*exprs, output_field=target._meta.pk)

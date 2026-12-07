@@ -242,13 +242,14 @@ shortcut. Also, `admin.PermissibleObjectAssignMixin` extends the
       (For instance if you want to check a related parent object to determine whether
       the user has access to the child object. This is critical for PermDomain behavior.)
         - After any foreign keys, the path may run into a `JSONField` and on through
-          its keys (e.g. "batch.meta.execution.root"): the value at the last key is
+          its keys (not array indexes) (e.g. "batch.meta.execution.root"): the value at the last key is
           the id of an object of the model `model_label` names. A non-dict value on
           the way counts as blank. In lists the value is cast to the type of that
           model's pk, so it must be a valid id or null (on PostgreSQL a malformed one
           makes the cast, and so the list query, fail).
-        - It may also be a sequence of paths. The first path that names an object
-          (a non-null value) is the one checked: precedence, not OR. E.g.
+        - It may also be a sequence of paths. The first path with a value (not
+          null) is the one checked, even if its object is gone: precedence, not
+          OR. E.g.
           `p(["view"], ("meta.execution.root", "batch.root"), model_label="app.Root")`
     - `allow_blank`: If `True`, the check passes when `obj_path` names no object: a
       null value, or the id of an object that no longer exists. This holds for
@@ -266,8 +267,8 @@ shortcut. Also, `admin.PermissibleObjectAssignMixin` extends the
       paths it may be given, and they must lead to that model.
 - PermDef objects can be combined with each other, either with `|` or `&` - e.g.
   `PermDef(["view"]) | PermDef(["custom_perm"])`. In lists the children's
-  querysets combine with Django's queryset `&` / `|` into one WHERE, so the result
-  still takes `.filter()`, `.order_by()`, `.count()` and slicing.
+  filters combine into one WHERE, so the result still takes `.filter()`,
+  `.order_by()`, `.count()` and slicing.
 
 
 # Example flow

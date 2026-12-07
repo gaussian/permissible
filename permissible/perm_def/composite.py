@@ -4,10 +4,11 @@ Author: Kut Akdogan & Gaussian Holdings, LLC. (2016-)
 """
 
 from functools import reduce
-from operator import and_, or_
+from operator import or_
 from typing import Iterable, Optional, Type
 
 from django.contrib.auth.models import PermissionsMixin
+from django.db.models.query import EmptyQuerySet
 
 from .base import BasePermDef, BasePermDefObj
 
@@ -116,22 +117,28 @@ class CompositePermDef(BasePermDef):
 
     def filter_queryset(self, queryset, user, context=None):
         """
-        Filter a queryset down to the objects permitted by this CompositePermDef.
-        Combines the children's querysets with `&` / `|` (one WHERE), so the result
-        still takes `.filter()`, `.order_by()`, `.count()` and slicing.
+        Filter a queryset down to the objects permitted by this CompositePermDef,
+        in one WHERE: AND filters by each child in turn, OR combines the
+        children's querysets with `|`.
         """
         # Safety check: if no child perm_defs, just return none()
         if not self.perm_defs:
             return queryset.none()
 
-        # (an empty child, `queryset.none()`, empties `&` and drops out of `|`)
-        return reduce(
-            and_ if self.operator == "and" else or_,
-            (
-                d.filter_queryset(queryset, user, context=context)
-                for d in self.perm_defs
-            ),
-        )
+        if self.operator == "or":
+            return reduce(
+                or_,
+                (
+                    d.filter_queryset(queryset, user, context=context)
+                    for d in self.perm_defs
+                ),
+            )
+        for perm_def in self.perm_defs:
+            queryset = perm_def.filter_queryset(queryset, user, context=context)
+            # Stop at an empty child, as check_obj does: the rest may rely on it
+            if isinstance(queryset, EmptyQuerySet):
+                break
+        return queryset
 
     def iter_perm_defs(self) -> Iterable[BasePermDef]:
         """
