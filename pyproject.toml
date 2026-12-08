@@ -32,6 +32,11 @@ dev = [
     "pytest-django>=4.12.0",
     "ruff>=0.10",
 ]
+# Database drivers for the test suite (DB_VENDOR in tests/settings.py).
+# Groups, not extras: consumers pick their own driver, and --all-extras
+# stays free of mysqlclient, which needs MySQL client libraries to build.
+postgres = ["psycopg[binary]>=3.2,<4"]
+mysql = ["mysqlclient>=2.2"]
 
 [tool.uv]
 # Dependency cooldown: never resolve a release under 7 days old.

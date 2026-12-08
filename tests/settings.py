@@ -56,11 +56,19 @@ TEMPLATES = [
     },
 ]
 
-# Database settings for tests
+# SQLite in memory by default; DB_VENDOR=postgresql or mysql (with the
+# matching uv group) runs the suite on that server, as CI's test-db job does.
+_DB_VENDOR = os.environ.get("DB_VENDOR", "sqlite3")
 DATABASES = {
     "default": {
-        "ENGINE": "django.db.backends.sqlite3",
-        "NAME": ":memory:",
+        "ENGINE": f"django.db.backends.{_DB_VENDOR}",
+        "NAME": os.environ.get(
+            "DB_NAME", ":memory:" if _DB_VENDOR == "sqlite3" else "permissible"
+        ),
+        "HOST": os.environ.get("DB_HOST", "127.0.0.1"),
+        "PORT": os.environ.get("DB_PORT", ""),
+        "USER": os.environ.get("DB_USER", "permissible"),
+        "PASSWORD": os.environ.get("DB_PASSWORD", "permissible"),
     }
 }
 

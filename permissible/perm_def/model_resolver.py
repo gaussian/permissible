@@ -1,6 +1,10 @@
+import json
+import re
+from contextlib import suppress
 from typing import Any, Optional, Type, Union
 
 from django.db import models
+from django.http import QueryDict
 
 
 class LazyModelResolverMixin(object):
@@ -120,11 +124,12 @@ class LazyModelResolverMixin(object):
 
         The returned dictionary contains:
         - final_model_class: the model class of the final attribute in the chain.
-        - final_attname: the attribute name for the final field (for example, "team_id").
         - root_field: the field of the first attribute in the chain, whose model
                             will be queried.
-        - root_query_path: the lookup string (e.g. "chainer__team_id") to be used with
-                        .values_list() on the root model.
+        - full_query_path: the lookup string from this model (e.g. "chainer__team_id").
+        - root_query_path (multi-level only): the lookup string (e.g. "team_id") to be
+                        used with .values_list() on the root model.
+        Into a JSON field: final_model_class None, json_at (its index in the chain).
 
         This helper unifies the chain resolution so that both direct (no DB query) and query
         modes share the same traversal logic.
@@ -162,6 +167,13 @@ class LazyModelResolverMixin(object):
             if i == 0:
                 # Save the first field as the root field for later reference.
                 root_field = field
+            if isinstance(field, models.JSONField):  # the rest are keys in its value
+                keys = chain[i + 1 :]  # Django reads any int() takes as an index
+                index = r"\s*[+-]?\d+(_\d+)*\s*"
+                assert keys and not any(re.fullmatch(index, key) for key in keys), (
+                    f"{attr_key}: needs keys after the JSON field, not indexes"
+                )
+                return {"final_model_class": None, "json_at": i}
             # Move to the related model for the next attribute in the chain.
             current_model = field.related_model
 
@@ -226,11 +238,17 @@ class LazyModelResolverMixin(object):
         valid_dict_key_to_field_name.update(
             {f.attname: f.attname for f in valid_fields}
         )
+        form = isinstance(obj_dict, QueryDict)
         obj_dict = {
             valid_dict_key_to_field_name[f]: v
             for f, v in obj_dict.items()
             if f in valid_dict_key_to_field_name
         }
+        # Form data carries a JSON field as text, which DRF parses: so do we
+        for f in valid_fields:
+            if form and isinstance(f, models.JSONField) and f.attname in obj_dict:
+                with suppress(ValueError, TypeError):  # TypeError: a file upload
+                    obj_dict[f.attname] = json.loads(obj_dict[f.attname])
         obj = cls(**obj_dict)
         if obj_dict.get("id"):
             obj._state.adding = False
