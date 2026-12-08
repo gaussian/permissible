@@ -612,13 +612,13 @@ def test_operand_order_same_rows_and_sql(items, user, lone, outer, inner):
     assert visible(first, user) == visible(last, user)
     first_sql, last_sql = sql(first, user), sql(last, user)
     # Each leaf's permission subqueries appear once, however it is nested
-    perms = '"guardian_userobjectpermission"'
+    perms = connection.ops.quote_name("guardian_userobjectpermission")
     leaves = sum(sql(leaf, user).count(perms) for leaf in (lone, BY_FK, BY_BATCH))
     assert first_sql.count(perms) == last_sql.count(perms) == leaves == 3
     # `batch` is joined once, except where an AND sibling joined it before an OR
     # child joins it too: Django never reuses a join when it ANDs two querysets
     twice = lone is BY_BATCH_JSON and (outer, inner) == (and_, or_)
-    join = 'JOIN "tests_pathbatch"'
+    join = "JOIN " + connection.ops.quote_name("tests_pathbatch")
     assert (first_sql.count(join), last_sql.count(join)) == (1 + twice, 1)
     if not twice:  # The same clauses, at most in another order
         assert sorted(first_sql) == sorted(last_sql)
