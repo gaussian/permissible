@@ -45,7 +45,7 @@ jobs:
         run: uv run --all-extras pytest
 
   # The same suite on both servers: PostgreSQL rejects SQL that SQLite takes,
-  # and each casts JSON text to ids its own way.
+  # and each reads JSON and casts ids to text its own way.
   test-db:
     name: test (${{ matrix.vendor }})
     runs-on: ubuntu-latest

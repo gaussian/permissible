@@ -74,7 +74,7 @@ class PathBigTarget(PermissibleMixin, models.Model):
 
 
 class PathIntTarget(PermissibleMixin, models.Model):
-    """A 32-bit pk: a JSON id too big for it must not fail the cast."""
+    """A 32-bit pk: a JSON id too big for it names no object."""
 
     id = models.AutoField(primary_key=True)
 
@@ -142,8 +142,9 @@ def targets(user):
 @pytest.fixture
 def items(targets):
     granted, other, gone = targets
-    b_granted = PathBatch.objects.create(target_id=granted, meta={"root": granted})
+    # b_other first, so no batch's pk equals its target's
     b_other = PathBatch.objects.create(target_id=other, meta={"root": other})
+    b_granted = PathBatch.objects.create(target_id=granted, meta={"root": granted})
     rows = {
         "exec": dict(meta={"execution": {"root": granted}}),
         "capture": dict(meta={"capture": {"root": granted}}),
@@ -260,7 +261,8 @@ def test_visible(items, user, perm, seen):
     "perm, match",
     [
         (p(["view"], "meta.execution.root"), "model_label"),
-        (p(["view"], "meta", model_label=TARGET), "keys, not indexes"),
+        (p(["view"], "meta", model_label=TARGET), "needs keys"),
+        (p(["view"], "meta. 1", model_label=TARGET), "not indexes"),
         (p(["view"], "meta.roots.0", model_label=TARGET), "not indexes"),
         (p(["view"], "meta.1_000", model_label=TARGET), "not indexes"),
         (p(["view"], "meta.roots.-1", model_label=TARGET), "not indexes"),
@@ -296,8 +298,8 @@ def test_check_global_with_paths(user):
     assert p(["view"], ["target", "batch.target"]).check_global(PathItem, user)
 
 
-# A value that is not a well-formed id names no object, in lists and checks alike:
-# PostgreSQL failed the whole list on one, SQLite and MySQL matched "1abc" to 1.
+# A value that is not an id's exact text names no object, in lists and checks alike
+# (digits out of the pk's range too).
 MALFORMED = ["1abc", True, 1.0, "", " 1", "1\n", [1], "9" * 19, "9" * 20]
 
 
@@ -366,29 +368,33 @@ def test_json_path_to_uuid_pk(user, model):
     }
 
 
-# A malformed foreign-key id in request data: no 500; it names no object.
+# A malformed or missing foreign-key id in request data: no 500; it names no object.
+@pytest.mark.parametrize("junk", ["abc", {"id": 1}, [1]])
 @pytest.mark.parametrize("allow_blank", [False, True])
-def test_malformed_fk_id(targets, user, allow_blank):
-    data = {"name": "new", "target": "abc", "batch": "abc", "uuid_target": "abc"}
+def test_malformed_fk_id(user, allow_blank, junk):
+    data = {"name": "new", "target": junk, "batch": junk, "uuid_target": junk}
     (obj,) = PathItem.make_objs_from_data(data)
     kw = dict(allow_blank=allow_blank)
-    assert p(["view"], "target", **kw).check_obj(obj, user) == allow_blank
-    by_filter = p([], "target", obj_filter=("name", "!=", "x"), **kw)
-    assert by_filter.check_obj(obj, user) == allow_blank
-    assert p(["view"], "batch.target", **kw).check_obj(obj, user) == allow_blank
-    assert (
-        p(["view"], "batch.meta.root", model_label=TARGET, **kw).check_obj(obj, user)
-        == allow_blank
-    )
+    perms = [
+        p(["view"], "target", **kw),
+        p([], "target", **kw),
+        p([], "target", obj_filter=("name", "!=", "x"), **kw),
+        p(["view"], "batch.target", **kw),
+        p(["view"], "batch.meta.root", model_label=TARGET, **kw),
+        p(["view"], "uuid_target", **kw),
+        p(["view"], "uuid_target.target", **kw),
+    ]
+    for perm in perms:
+        assert perm.check_obj(obj, user) == allow_blank, perm
 
 
-def test_malformed_uuid_fk_id(user):
-    (obj,) = PathItem.make_objs_from_data({"name": "new", "uuid_target": "abc"})
+def test_json_path_through_a_missing_fk(user):
+    (obj,) = PathItem.make_objs_from_data({"name": "new", "batch": 999999})
     for allow_blank in (False, True):
-        by_uuid = p(["view"], "uuid_target", allow_blank=allow_blank)
-        assert by_uuid.check_obj(obj, user) == allow_blank
-        multi_hop = p(["view"], "uuid_target.target", allow_blank=allow_blank)
-        assert multi_hop.check_obj(obj, user) == allow_blank
+        perm = p(
+            ["view"], "batch.meta.root", model_label=TARGET, allow_blank=allow_blank
+        )
+        assert perm.check_obj(obj, user) == allow_blank
 
 
 def test_fk_to_a_proxy_with_the_concrete_label(targets, user):
@@ -418,9 +424,11 @@ def test_json_keys_in_order(targets, user):
     PathItem.objects.create(name="ab", meta={"a": {"b": {"root": granted}}})
     PathItem.objects.create(name="ba", meta={"b": {"a": {"root": granted}}})
     assert visible(p(["view"], "meta.a.b.root", model_label=TARGET), user) == {"ab"}
+    PathItem.objects.create(name="2a", meta={"2a": granted})  # a key, not an index
+    assert visible(p(["view"], "meta.2a", model_label=TARGET), user) == {"2a"}
 
 
-def test_file_under_a_json_field_name(targets, user):
+def test_file_under_a_json_field_name(user):
     data = QueryDict(mutable=True)
     data.update({"name": "new", "meta": SimpleUploadedFile("m.json", b"{}")})
     (obj,) = PathItem.make_objs_from_data(data)
@@ -470,6 +478,13 @@ def test_check_obj_queries(items, user, django_assert_num_queries):
         assert allow_blank.check_obj(gone, user)
     with django_assert_num_queries(1):
         assert not allow_blank.check_obj(live, user)
+
+
+def test_and_composite_runs_no_query(items, user, django_assert_num_queries):
+    BY_FK.filter_queryset(PathItem.objects.all(), user)  # caches the content type
+    with django_assert_num_queries(0):
+        for perm in (BY_FK & NO_PERMS & BY_BATCH, BY_FK & NOT_BLANK & BY_BATCH_JSON):
+            perm.filter_queryset(PathItem.objects.all(), user)
 
 
 # --- `CompositePermDef.filter_queryset`: one WHERE, same objects as union()/intersection()

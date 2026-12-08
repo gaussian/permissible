@@ -9,7 +9,7 @@ from typing import Any, Type, Optional, Callable, Sequence, Union
 
 from django.apps import apps
 from django.contrib.auth.models import PermissionsMixin
-from django.core.exceptions import ValidationError
+from django.core.exceptions import ObjectDoesNotExist, ValidationError
 from django.db.models import Exists, F, OuterRef, Q, TextField, Value
 from django.db.models.fields.json import KeyTextTransform
 from django.db.models.functions import Cast, Coalesce
@@ -54,13 +54,13 @@ class PermDef(BasePermDef):
         input object, excluding the initial class (e.g. "survey.project.team" for a Question
         model). If not provided, the input object will be used. If the first element is "_context",
         then we will try to get the object from the context that is also provided to the check.
-        It may end in a JSONField's keys (e.g. "batch.meta.root", the int or UUID id of a
-        `model_label` object), or be a sequence of paths: the first with a value is checked.
+        It may end in a JSONField's keys (e.g. "batch.meta.root": the exact text of the id of
+        a `model_label` object), or be a sequence of paths: the first with a value is checked.
         :param obj_filter: A tuple of strings for additional filtering on the object in the format of (obj_attr, operator, needed_value)). Needed value can also be a path starting with "_context" to get the value from the context (e.g. ("project_id", "==", "_context.project_id")).
         :param global_condition_checker: A function/str that takes the user and additional
         context, and returns a boolean, which is AND'd with the result of user.has_perms to
         return whether permission is successful.
-        :param allow_blank: If True, the obejct permission will pass if the object is None.
+        :param allow_blank: If True, the object permission passes if `obj_path` names no object.
         :param model_label: A string that is the label of the model to be used in the permission
         check. If not provided, the model of the input object will be used. Required when
         `obj_path` starts with "_context." or runs into a JSON field.
@@ -121,7 +121,7 @@ class PermDef(BasePermDef):
 
         # Try to get the necessary object class
         if self.model_label or self.obj_path:
-            obj_class = self._target(obj_class)
+            obj_class = self._get_obj_class(obj_class)
 
         # Fail if no object class
         if not obj_class:
@@ -216,7 +216,7 @@ class PermDef(BasePermDef):
         if self.obj_path and not self.key_to_obj_in_context:
             # eg obj_path = "survey.project.team" for a Question model: obj_class
             # is Team, and obj_query_path is "survey__project__team_id"
-            obj_class = self._target(obj_class)
+            obj_class = self._get_obj_class(obj_class)
             queryset, obj_query_path, obj_key = self._alias_obj_pk(queryset, obj_class)
             # Get the queryset of all objects
             obj_queryset = obj_class.objects.all()
@@ -230,8 +230,8 @@ class PermDef(BasePermDef):
         obj_queryset = self._apply_obj_filter_to_queryset(obj_queryset, context)
 
         # In some cases we don't even need to check perms
-        # If pre-check fails, return an empty queryset (with allow_blank, of the rows
-        # that name an object), but if it passes, continue
+        # If pre-check fails, return an empty queryset (with allow_blank, only the rows
+        # that name no object), but if it passes, continue
         # without doing perm checking (the reason we don't return immediately if
         # the pre-check succeeds is that we may still need to translate the
         # obj_queryset to the original model's queryset)
@@ -269,7 +269,7 @@ class PermDef(BasePermDef):
 
         return queryset
 
-    def _target(self, obj_class: Type[BasePermDefObj]) -> Type[BasePermDefObj]:
+    def _get_obj_class(self, obj_class: Type[BasePermDefObj]) -> Type[BasePermDefObj]:
         """The model of the object the paths name; asserts each path leads to it."""
         if self.model_label:
             target = apps.get_model(self.model_label)
@@ -289,18 +289,18 @@ class PermDef(BasePermDef):
     def _find_obj(self, obj: BasePermDefObj) -> Optional[BasePermDefObj]:
         """The object the first path with a value names. None if that value is no id,
         or if the object is gone (with allow_blank)."""
-        target = self._target(obj.__class__)
-        with suppress(ValueError, ValidationError):  # a value that is no id names none
+        target = self._get_obj_class(obj.__class__)
+        with suppress(TypeError, ValueError, ObjectDoesNotExist, ValidationError):
             pks = (self._read_pk(obj, path, target) for path in self.obj_paths)
             pk = next((pk for pk in pks if pk is not None), None)
-            found = target.objects.filter(pk=pk)
+            found = target.objects.filter(pk=pk)  # raises if pk is no id
             if pk is None or (self.allow_blank and not found.exists()):
                 return None
             return found.first() if self.obj_filter else target(pk=pk)
         return None
 
     @staticmethod
-    def _read_pk(obj: BasePermDefObj, path: str, target) -> Any:
+    def _read_pk(obj: BasePermDefObj, path: str, target: Type[BasePermDefObj]) -> Any:
         """The id `path` names on `obj`, or None if it holds no value."""
         chain = obj.resolve_chain(path)
         if "json_at" not in chain:

@@ -3,8 +3,6 @@
 Author: Kut Akdogan & Gaussian Holdings, LLC. (2016-)
 """
 
-from functools import reduce
-from operator import or_
 from typing import Iterable, Optional, Type
 
 from django.contrib.auth.models import PermissionsMixin
@@ -124,10 +122,10 @@ class CompositePermDef(BasePermDef):
             return queryset.none()
 
         if self.operator == "or":
-            children = (
-                d.filter_queryset(queryset, user, context) for d in self.perm_defs
-            )
-            return reduce(or_, children)
+            permitted = queryset.none()
+            for perm_def in self.perm_defs:
+                permitted |= perm_def.filter_queryset(queryset, user, context=context)
+            return permitted
         for perm_def in self.perm_defs:
             queryset = perm_def.filter_queryset(queryset, user, context=context)
             # Stop at a child that returns none(), as check_obj does: the rest may rely on it

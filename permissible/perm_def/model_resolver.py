@@ -169,9 +169,9 @@ class LazyModelResolverMixin(object):
                 root_field = field
             if isinstance(field, models.JSONField):  # the rest are keys in its value
                 keys = chain[i + 1 :]  # Django reads any int() takes as an index
-                is_index = re.compile(r"\s*[+-]?\d+(_\d+)*\s*").fullmatch
-                assert keys and not any(map(is_index, keys)), (
-                    f"{attr_key}: keys, not indexes"
+                index = r"\s*[+-]?\d+(_\d+)*\s*"
+                assert keys and not any(re.fullmatch(index, key) for key in keys), (
+                    f"{attr_key}: needs keys after the JSON field, not indexes"
                 )
                 return {"final_model_class": None, "json_at": i}
             # Move to the related model for the next attribute in the chain.

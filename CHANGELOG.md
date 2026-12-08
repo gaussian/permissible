@@ -31,12 +31,11 @@
   so it disagreed with the list.
 - `CompositePermDef.filter_queryset` filters in one WHERE, not `intersection()` /
   `union()`: AND filters by each child in turn and stops at one that returns
-  `none()`, as `check_obj` stops at a failing one; OR combines the children with queryset `|`. Same objects, but
-  a row can now repeat when a child's `obj_filter` crosses a multi-valued relation
-  (as with a single `PermDef`). The result takes `.filter()`, `.order_by()`,
-  `.count()` and slicing, and the `.exists()` query per child of an AND is gone.
+  `none()`, as `check_obj` does; OR combines the children with queryset `|`.
+  Same objects, but a row can now repeat when a child's `obj_filter` crosses a
+  multi-valued relation (as with a single `PermDef`). The result takes `.filter()`,
+  `.order_by()`, `.count()` and slicing; the per-child `.exists()` of an AND is gone.
 - Fix: a composite nested in an AND composite, e.g. `(a | b) & c`, listed nothing.
-
 - A method the viewset route does not map gets 405 from `PermissiblePerms.has_permission`, whoever asks, in place of the `action=None` warning and a 401/403. Direct callers passing `action=None` still get the warning.
 - 7-day dependency cooldown: `exclude-newer = "7 days"` under `[tool.uv]`. Releases build with `uv build`, so setuptools gets the cooldown too.
 - `OWNER_ROLE = "own"` (`permissible.models`).

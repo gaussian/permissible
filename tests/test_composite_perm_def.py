@@ -4,7 +4,6 @@ from django.db.models.query import QuerySet
 
 from permissible.perm_def import PermDef
 from permissible.perm_def.composite import CompositePermDef
-from permissible.perm_def.short_perms import ShortPermsMixin
 
 
 # Reuse dummy classes from test_perm_def for consistency
@@ -16,18 +15,6 @@ class DummyUser:
 
     def has_perms(self, perms, obj):
         return self.perms_result
-
-
-# Mock manager class for queryset operations
-class MockManager:
-    def __get__(self, obj, objtype=None):
-        manager = MagicMock()
-        manager.all.return_value = manager
-        manager.filter.return_value = manager
-        manager.exclude.return_value = manager
-        manager.values_list.return_value = [1, 2, 3]
-        manager.none.return_value = MagicMock(spec=QuerySet)
-        return manager
 
 
 class DummyShortPermsMixin:
@@ -42,35 +29,12 @@ class DummyShortPermsMixin:
 
 class DummyObj(DummyShortPermsMixin):
     _meta = type("Meta", (), {"app_label": "testapp", "model_name": "dummy"})
-    objects = MockManager()
 
     def __init__(self, pk, allowed=True, **kwargs):
         self.pk = pk
         self.allowed = allowed
         for key, val in kwargs.items():
             setattr(self, key, val)
-
-    def get_unretrieved(self, path):
-        parts = path.split(".")
-        current = self
-        for part in parts:
-            if hasattr(current, part):
-                current = getattr(current, part)
-            else:
-                return None
-        return current
-
-    @classmethod
-    def get_unretrieved_class(cls, path):
-        return cls
-
-    @classmethod
-    def resolve_chain(cls, path):
-        return {
-            "final_model_class": cls,
-            "root_query_path": path.replace(".", "__"),
-            "full_query_path": path.replace(".", "__"),
-        }
 
 
 class TestCompositePermDef(unittest.TestCase):
@@ -88,10 +52,6 @@ class TestCompositePermDef(unittest.TestCase):
         )
         self.false_perm = PermDef(
             short_perm_codes=["view"], global_condition_checker=lambda u, c: False
-        )
-        self.path_perm = PermDef(short_perm_codes=["view"], obj_path="related")
-        self.filter_perm = PermDef(
-            short_perm_codes=["view"], obj_filter=("status", "==", "public")
         )
 
     def test_composite_or_check_obj(self):
@@ -230,10 +190,10 @@ class TestCompositePermDef(unittest.TestCase):
     def test_operator_with_non_perm_def(self):
         """Test that operators with non-PermDef objects return NotImplemented."""
         with self.assertRaises(TypeError):
-            result = self.true_perm | "not a perm_def"
+            self.true_perm | "not a perm_def"
 
         with self.assertRaises(TypeError):
-            result = self.true_perm & 42
+            self.true_perm & 42
 
     def test_invalid_operator(self):
         """Test that CompositePermDef raises ValueError for invalid operators."""
@@ -246,13 +206,13 @@ class TestCompositePermDef(unittest.TestCase):
 
     def test_empty_composite(self):
         # Test that an empty composite behaves correctly
-        composite = CompositePermDef([], "or")
-        queryset = MagicMock(spec=QuerySet)
-        none_qs = MagicMock(spec=QuerySet)
-        queryset.none.return_value = none_qs
-
-        result = composite.filter_queryset(queryset, self.user, self.context)
-        self.assertEqual(result, none_qs)
+        for operator in ("or", "and"):
+            composite = CompositePermDef([], operator)
+            queryset = MagicMock(spec=QuerySet)
+            none_qs = MagicMock(spec=QuerySet)
+            queryset.none.return_value = none_qs
+            result = composite.filter_queryset(queryset, self.user, self.context)
+            self.assertEqual(result, none_qs)
 
 
 if __name__ == "__main__":
