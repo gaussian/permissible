@@ -30,8 +30,19 @@ class BasePermDef:
     def filter_queryset(self, queryset, user, context=None):
         raise NotImplementedError
 
+    def _combine(self, other, operator):
+        """`a | b` / `a & b` for any perm defs; an `a` of the same operator flattens."""
+        from .composite import CompositePermDef
+
+        if not isinstance(other, BasePermDef):
+            return NotImplemented
+        same = getattr(self, "operator", None) == operator
+        return CompositePermDef(
+            [*(self.perm_defs if same else [self]), other], operator
+        )
+
     def __or__(self, other):
-        raise NotImplementedError
+        return self._combine(other, "or")
 
     def __and__(self, other):
-        raise NotImplementedError
+        return self._combine(other, "and")

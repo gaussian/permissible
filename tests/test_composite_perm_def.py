@@ -187,6 +187,21 @@ class TestCompositePermDef(unittest.TestCase):
         # The overall result should pass (because the first AND passes)
         self.assertTrue(complex_perm.check_obj(self.dummy_obj, self.user))
 
+    def test_operators_mix_perm_def_and_composite_in_either_order(self):
+        """PermDef & / | CompositePermDef works in both orders (left side flattens)."""
+        t, f = self.true_perm, self.false_perm
+        for op, combine in (("and", lambda a, b: a & b), ("or", lambda a, b: a | b)):
+            for comp_op in ("and", "or"):
+                comp = CompositePermDef([t, f], comp_op)
+                expected = "or" in (op, comp_op)  # t & (t ? f), or t | anything
+                left = combine(t, comp)
+                self.assertEqual((left.operator, left.perm_defs), (op, [t, comp]))
+                self.assertEqual(left.check_obj(self.dummy_obj, self.user), expected)
+                right = combine(comp, t)
+                flat = [t, f, t] if comp_op == op else [comp, t]
+                self.assertEqual((right.operator, right.perm_defs), (op, flat))
+                self.assertEqual(right.check_obj(self.dummy_obj, self.user), expected)
+
     def test_operator_with_non_perm_def(self):
         """Test that operators with non-PermDef objects return NotImplemented."""
         with self.assertRaises(TypeError):
@@ -194,6 +209,9 @@ class TestCompositePermDef(unittest.TestCase):
 
         with self.assertRaises(TypeError):
             self.true_perm & 42
+
+        with self.assertRaises(TypeError):
+            (self.true_perm | self.false_perm) & 42
 
     def test_invalid_operator(self):
         """Test that CompositePermDef raises ValueError for invalid operators."""

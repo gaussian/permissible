@@ -491,44 +491,6 @@ class PermDef(BasePermDef):
         """Yield myself so I acts like a 1-element collection."""
         yield self
 
-    def __or__(self, other):
-        """
-        Overloaded | operator for combining permissions with OR logic.
-
-        This allows for a more readable syntax when combining permission definitions:
-        `perm1 | perm2` instead of `CompositePermDef([perm1, perm2], "or")`
-
-        Args:
-            other: Another PermDef instance to combine with this one
-
-        Returns:
-            CompositePermDef: A new composite with OR logic
-        """
-        from .composite import CompositePermDef
-
-        if not isinstance(other, PermDef):
-            return NotImplemented
-        return CompositePermDef([self, other], "or")
-
-    def __and__(self, other):
-        """
-        Overloaded & operator for combining permissions with AND logic.
-
-        This allows for a more readable syntax when combining permission definitions:
-        `perm1 & perm2` instead of `CompositePermDef([perm1, perm2], "and")`
-
-        Args:
-            other: Another PermDef instance to combine with this one
-
-        Returns:
-            CompositePermDef: A new composite with AND logic
-        """
-        from .composite import CompositePermDef
-
-        if not isinstance(other, PermDef):
-            return NotImplemented
-        return CompositePermDef([self, other], "and")
-
 
 # Shorthand alias for the class
 p = PermDef

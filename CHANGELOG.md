@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fix: `PermDef & composite` and `PermDef | composite` raised `TypeError`; any
+  mix of `PermDef` and `CompositePermDef` now combines in either order. A
+  composite combined with a non-perm-def (e.g. `(a | b) & 42`) now raises
+  `TypeError`, as a `PermDef` already did, instead of building a broken composite.
 - `PermDef(obj_path=...)` may run into a `JSONField`: after any foreign keys, a
   JSON field name is followed by keys (not array indexes), and the value at the
   last key is the id of an object of the model `model_label` names (`model_label`
