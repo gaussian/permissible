@@ -6,13 +6,16 @@
   JSON field name is followed by keys (not array indexes), and the value at the
   last key is the id of an object of the model `model_label` names (`model_label`
   is now allowed with any `obj_path`; a foreign-key path must lead to that model).
-  An integer id may be a number or digits; a UUID may be in any case, with or
-  without hyphens. Any other value names no object, so a malformed one cannot
-  fail the list query on PostgreSQL. A JSON field sent as form data is parsed
+  The id is matched as its exact text (`5`, `"5"`, `str(uuid)`), so any other
+  value names no object and cannot fail the list query. Lists match a JSON id to
+  a UUID primary key on PostgreSQL only. A JSON field sent as form data is parsed
   when `make_obj_from_data` builds the object to check, as DRF parses it.
-- `obj_path` may be a sequence of paths: the first path with an id is the one
-  checked (precedence, not OR). A list uses `Coalesce` of the paths. A plain
-  string behaves as before.
+- `obj_path` may be a sequence of paths: the first path with a value is the one
+  checked, even if it names no object (precedence, not OR). A list uses
+  `Coalesce` of the paths. A plain string behaves as before.
+- A malformed foreign-key id in request data (e.g. `"abc"`) names no object: no
+  500 behind other foreign keys, and with `allow_blank=True` the check passes
+  (DRF then rejects the id). It used to be checked as is, so a perm failed.
 - **Behavior change, `allow_blank=True` in lists:** `filter_queryset` (and so
   `PermissibleFilter`) now honors `allow_blank`. It used to drop every row whose
   `obj_path` named no object; it now keeps them, as `check_obj` always has (even
@@ -27,8 +30,8 @@
   the filter against it; it used to read the defaults of an unretrieved instance,
   so it disagreed with the list.
 - `CompositePermDef.filter_queryset` filters in one WHERE, not `intersection()` /
-  `union()`: AND filters by each child in turn and stops at an empty one, as
-  `check_obj` does; OR combines the children with queryset `|`. Same objects, but
+  `union()`: AND filters by each child in turn and stops at one that returns
+  `none()`, as `check_obj` stops at a failing one; OR combines the children with queryset `|`. Same objects, but
   a row can now repeat when a child's `obj_filter` crosses a multi-valued relation
   (as with a single `PermDef`). The result takes `.filter()`, `.order_by()`,
   `.count()` and slicing, and the `.exists()` query per child of an AND is gone.

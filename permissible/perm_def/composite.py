@@ -130,7 +130,7 @@ class CompositePermDef(BasePermDef):
             return reduce(or_, children)
         for perm_def in self.perm_defs:
             queryset = perm_def.filter_queryset(queryset, user, context=context)
-            # Stop at an empty child, as check_obj does: the rest may rely on it
+            # Stop at a child that returns none(), as check_obj does: the rest may rely on it
             if queryset.query.is_empty():
                 break
         return queryset
