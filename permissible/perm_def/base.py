@@ -31,15 +31,16 @@ class BasePermDef:
         raise NotImplementedError
 
     def _combine(self, other, operator):
-        """`a | b` / `a & b` for any perm defs; an `a` of the same operator flattens."""
+        """`a | b` / `a & b` for any perm defs; a side of the same operator flattens."""
         from .composite import CompositePermDef
 
         if not isinstance(other, BasePermDef):
             return NotImplemented
-        same = getattr(self, "operator", None) == operator
-        return CompositePermDef(
-            [*(self.perm_defs if same else [self]), other], operator
-        )
+        sides = [
+            s.perm_defs if getattr(s, "operator", None) == operator else [s]
+            for s in (self, other)
+        ]
+        return CompositePermDef([d for side in sides for d in side], operator)
 
     def __or__(self, other):
         return self._combine(other, "or")

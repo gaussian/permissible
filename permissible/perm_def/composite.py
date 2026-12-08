@@ -122,10 +122,20 @@ class CompositePermDef(BasePermDef):
             return queryset.none()
 
         if self.operator == "or":
-            permitted = queryset.none()
+            # Children filter a bare queryset: `queryset`'s WHERE is ANDed once, after,
+            # not copied into each OR branch (`&` refuses values(): those keep copies)
+            bare = queryset._fields is None
+            base = queryset.model._base_manager.all() if bare else queryset
+            if bare and queryset.query.distinct:
+                base = base.distinct(*queryset.query.distinct_fields)
+            permitted = base.none()
             for perm_def in self.perm_defs:
-                permitted |= perm_def.filter_queryset(queryset, user, context=context)
-            return permitted
+                permitted |= perm_def.filter_queryset(base, user, context=context)
+            if not bare:
+                return permitted
+            return (
+                queryset.none() if permitted.query.is_empty() else queryset & permitted
+            )
         for perm_def in self.perm_defs:
             queryset = perm_def.filter_queryset(queryset, user, context=context)
             # Stop at a child that returns none(), as check_obj does: the rest may rely on it

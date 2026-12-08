@@ -6,6 +6,14 @@
   mix of `PermDef` and `CompositePermDef` now combines in either order. A
   composite combined with a non-perm-def (e.g. `(a | b) & 42`) now raises
   `TypeError`, as a `PermDef` already did, instead of building a broken composite.
+  A side of the same operator flattens on either side: `a & (b & c)` is `a & b & c`.
+- Faster lists: an OR composite's `filter_queryset` no longer copies the WHERE it
+  is handed into each branch. `p & (a | b)`, and any filtered queryset, used to
+  give `(p AND a) OR (p AND b)`, running `p`'s permission subquery once per
+  branch; it now gives `p AND (a OR b)`. Where an AND sibling and an OR child
+  join the same table, the join appears twice (Django never reuses a join when
+  it ANDs querysets); each subquery still runs once. A `values()` queryset, which
+  Django will not AND, still gets the copies.
 - `PermDef(obj_path=...)` may run into a `JSONField`: after any foreign keys, a
   JSON field name is followed by keys (not array indexes), and the value at the
   last key is the id of an object of the model `model_label` names (`model_label`
@@ -37,7 +45,8 @@
   so it disagreed with the list.
 - `CompositePermDef.filter_queryset` filters in one WHERE, not `intersection()` /
   `union()`: AND filters by each child in turn and stops at one that returns
-  `none()`, as `check_obj` does; OR combines the children with queryset `|`.
+  `none()`, as `check_obj` does; OR combines the children with queryset `|`
+  and ANDs the result with the queryset it is handed.
   Same objects, but a row can now repeat when a child's `obj_filter` crosses a
   multi-valued relation (as with a single `PermDef`). The result takes `.filter()`,
   `.order_by()`, `.count()` and slicing; the per-child `.exists()` of an AND is gone.

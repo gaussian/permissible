@@ -18,9 +18,11 @@ from django.db import connection, models
 from django.db.models import Count
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.http import QueryDict
+from django.test.utils import CaptureQueriesContext
 
 from permissible.models import PermissibleMixin, assign_short_perms
 from permissible.perm_def import p
+from permissible.perm_def.composite import CompositePermDef
 
 TARGET = "tests.PathTarget"
 
@@ -558,3 +560,119 @@ def test_composite_context(items, user):
         "batch",
     }
     assert not (guard & by_name).filter_queryset(qs, user, {}).exists()
+
+
+# --- Operand order: a PermDef and a composite combine either way at the same cost
+
+SYMBOL = {and_: "&", or_: "|"}
+ORDERS = [
+    pytest.param(
+        lone,
+        outer,
+        inner,
+        id=f"{name}{SYMBOL[outer]}(FK{SYMBOL[inner]}BATCH)",
+    )
+    for lone, name in ((BY_EXEC, "EXEC"), (BY_BATCH_JSON, "BATCH_JSON"))
+    for outer in (and_, or_)
+    for inner in (and_, or_)
+]
+
+
+def both_orders(lone, outer, inner):
+    return outer(lone, inner(BY_FK, BY_BATCH)), outer(inner(BY_FK, BY_BATCH), lone)
+
+
+def sql(perm, user, qs=None):
+    return str(perm.filter_queryset(qs or PathItem.objects.all(), user).query)
+
+
+def leaf_cost(perm, method, obj, user):
+    """(result, queries) of `perm.<method>`: its leaves' own, short-circuited."""
+    if isinstance(perm, CompositePermDef):
+        queries, stop = 0, perm.operator == "or"
+        for child in perm.perm_defs:
+            ok, n = leaf_cost(child, method, obj, user)
+            queries += n
+            if ok == stop:
+                return stop, queries
+        return not stop, queries
+    with CaptureQueriesContext(connection) as captured:
+        ok = getattr(perm, method)(obj, user)
+    return ok, len(captured)
+
+
+def fresh(instance):
+    """`instance` (a user or a row) without its caches."""
+    return type(instance).objects.get(pk=instance.pk)
+
+
+@pytest.mark.parametrize("lone, outer, inner", ORDERS)
+def test_operand_order_same_rows_and_sql(items, user, lone, outer, inner):
+    first, last = both_orders(lone, outer, inner)
+    assert visible(first, user) == visible(last, user)
+    first_sql, last_sql = sql(first, user), sql(last, user)
+    # Each leaf's permission subqueries appear once, however it is nested
+    perms = '"guardian_userobjectpermission"'
+    leaves = sum(sql(leaf, user).count(perms) for leaf in (lone, BY_FK, BY_BATCH))
+    assert first_sql.count(perms) == last_sql.count(perms) == leaves == 3
+    # `batch` is joined once, except where an AND sibling joined it before an OR
+    # child joins it too: Django never reuses a join when it ANDs two querysets
+    twice = lone is BY_BATCH_JSON and (outer, inner) == (and_, or_)
+    join = 'JOIN "tests_pathbatch"'
+    assert (first_sql.count(join), last_sql.count(join)) == (1 + twice, 1)
+    if not twice:  # The same clauses, at most in another order
+        assert sorted(first_sql) == sorted(last_sql)
+
+
+@pytest.mark.parametrize("lone, outer, inner", ORDERS)
+@pytest.mark.parametrize(
+    "qs",
+    [
+        pytest.param(lambda: PathItem.objects.all(), id="all"),
+        pytest.param(lambda: PathItem.objects.exclude(name="blank"), id="filtered"),
+        pytest.param(lambda: PathItem.objects.distinct(), id="distinct"),
+    ],
+)
+def test_operand_order_one_list_query(
+    items, user, lone, outer, inner, qs, django_assert_num_queries
+):
+    qs = qs()
+    blank = int(bool(qs.query.where))
+    BY_FK.filter_queryset(PathItem.objects.all(), user)  # caches the content type
+    for perm in both_orders(lone, outer, inner):
+        with django_assert_num_queries(1) as captured:
+            listed = names(perm.filter_queryset(qs, user))
+        assert listed == visible(perm, user) - ({"blank"} if blank else set())
+        # The incoming WHERE is not copied into each OR branch
+        assert captured.captured_queries[0]["sql"].count("'blank'") == blank
+
+
+@pytest.mark.parametrize("lone, outer, inner", ORDERS)
+@pytest.mark.parametrize("values", [("name",), ("name", "batch_id")])
+def test_operand_order_values_queryset(items, user, lone, outer, inner, values):
+    for perm in both_orders(lone, outer, inner):
+        rows = perm.filter_queryset(PathItem.objects.values(*values), user)
+        assert {row["name"] for row in rows} == visible(perm, user)
+        assert all(set(row) == set(values) for row in rows)
+
+
+@pytest.mark.parametrize("method", ["check_obj", "check_global"])
+@pytest.mark.parametrize("lone, outer, inner", ORDERS)
+def test_operand_order_checks_cost_only_their_leaves(
+    items, user, lone, outer, inner, method
+):
+    """Composing adds no query: each check costs what its leaves cost, short-circuited."""
+    objs = list(PathItem.objects.all()) if method == "check_obj" else [PathItem]
+    again = fresh if method == "check_obj" else lambda model: model
+    for perm in both_orders(lone, outer, inner):
+        for obj in objs:
+            leaves = leaf_cost(perm, method, again(obj), fresh(user))
+            obj, checker = again(obj), fresh(user)
+            with CaptureQueriesContext(connection) as captured:
+                ok = getattr(perm, method)(obj, checker)
+            assert (ok, len(captured)) == leaves, obj
+
+
+def test_operators_run_no_query(items, user, django_assert_num_queries):
+    with django_assert_num_queries(0):
+        BY_EXEC & (BY_FK | BY_BATCH), (BY_FK | BY_BATCH) & BY_EXEC

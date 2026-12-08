@@ -1,5 +1,7 @@
 import unittest
+from operator import and_, or_
 from unittest.mock import MagicMock
+import pytest
 from django.db.models.query import QuerySet
 
 from permissible.perm_def import PermDef
@@ -187,21 +189,6 @@ class TestCompositePermDef(unittest.TestCase):
         # The overall result should pass (because the first AND passes)
         self.assertTrue(complex_perm.check_obj(self.dummy_obj, self.user))
 
-    def test_operators_mix_perm_def_and_composite_in_either_order(self):
-        """PermDef & / | CompositePermDef works in both orders (left side flattens)."""
-        t, f = self.true_perm, self.false_perm
-        for op, combine in (("and", lambda a, b: a & b), ("or", lambda a, b: a | b)):
-            for comp_op in ("and", "or"):
-                comp = CompositePermDef([t, f], comp_op)
-                expected = "or" in (op, comp_op)  # t & (t ? f), or t | anything
-                left = combine(t, comp)
-                self.assertEqual((left.operator, left.perm_defs), (op, [t, comp]))
-                self.assertEqual(left.check_obj(self.dummy_obj, self.user), expected)
-                right = combine(comp, t)
-                flat = [t, f, t] if comp_op == op else [comp, t]
-                self.assertEqual((right.operator, right.perm_defs), (op, flat))
-                self.assertEqual(right.check_obj(self.dummy_obj, self.user), expected)
-
     def test_operator_with_non_perm_def(self):
         """Test that operators with non-PermDef objects return NotImplemented."""
         with self.assertRaises(TypeError):
@@ -209,9 +196,6 @@ class TestCompositePermDef(unittest.TestCase):
 
         with self.assertRaises(TypeError):
             self.true_perm & 42
-
-        with self.assertRaises(TypeError):
-            (self.true_perm | self.false_perm) & 42
 
     def test_invalid_operator(self):
         """Test that CompositePermDef raises ValueError for invalid operators."""
@@ -231,6 +215,58 @@ class TestCompositePermDef(unittest.TestCase):
             queryset.none.return_value = none_qs
             result = composite.filter_queryset(queryset, self.user, self.context)
             self.assertEqual(result, none_qs)
+
+
+A, B, C = PermDef(["a"]), PermDef(["b"]), PermDef(["c"])
+
+
+def tree(perm):
+    """`perm` as nested `(operator, [children])`, with each leaf as the very object."""
+    if isinstance(perm, CompositePermDef):
+        return perm.operator, [tree(child) for child in perm.perm_defs]
+    return perm
+
+
+@pytest.mark.parametrize(
+    "perm, expected",
+    [
+        # A PermDef on either side of a composite (`PermDef & composite` used to raise)
+        (C & (A | B), ("and", [C, ("or", [A, B])])),
+        ((A | B) & C, ("and", [("or", [A, B]), C])),
+        (C | (A & B), ("or", [C, ("and", [A, B])])),
+        ((A & B) | C, ("or", [("and", [A, B]), C])),
+        # The same operator flattens on either side, so nesting never reaches SQL
+        (C & (A & B), ("and", [C, A, B])),
+        ((A & B) & C, ("and", [A, B, C])),
+        (C | (A | B), ("or", [C, A, B])),
+        ((A | B) | C, ("or", [A, B, C])),
+        ((A & B) & (C & A), ("and", [A, B, C, A])),
+        ((A | B) | (C | A), ("or", [A, B, C, A])),
+        ((A | B) & (C | A), ("and", [("or", [A, B]), ("or", [C, A])])),
+        ((A & B) | (C & A), ("or", [("and", [A, B]), ("and", [C, A])])),
+        (CompositePermDef([A, B], "and") & C, ("and", [A, B, C])),
+        (C & CompositePermDef([A, B], "and"), ("and", [C, A, B])),
+        (A & A, ("and", [A, A])),
+    ],
+)
+def test_operators_build_the_tree(perm, expected):
+    assert tree(perm) == expected
+
+
+def test_operators_leave_their_operands_alone():
+    left, right = A & B, B & C
+    left & right, right | left, C & left, left | C
+    assert (tree(left), tree(right)) == (("and", [A, B]), ("and", [B, C]))
+
+
+@pytest.mark.parametrize("perm", [A, A | B, A & B])
+@pytest.mark.parametrize("other", [42, "view", None, [A], {A}])
+@pytest.mark.parametrize("op", [and_, or_])
+def test_operators_reject_non_perm_defs_on_either_side(perm, other, op):
+    with pytest.raises(TypeError):
+        op(perm, other)
+    with pytest.raises(TypeError):
+        op(other, perm)
 
 
 if __name__ == "__main__":
