@@ -241,6 +241,18 @@ shortcut. Also, `admin.PermissibleObjectAssignMixin` extends the
       a **potentially different** object on whom we will actually check permissions.
       (For instance if you want to check a related parent object to determine whether
       the user has access to the child object. This is critical for PermDomain behavior.)
+        - After any foreign keys, the path may run into a `JSONField` and on through
+          its keys, not array indexes (e.g. "batch.meta.execution.root"): the value
+          at the last key is the id of an object of the model `model_label` names,
+          as its exact text (`5`, `"5"`, `str(uuid)`). Anything else there (`"1abc"`,
+          `true`, `""`, an uppercase UUID) names no object. Lists match a JSON id to
+          a UUID primary key on PostgreSQL only.
+        - It may also be a sequence of paths. The first path with a value is the one
+          checked, even if it names no object: precedence, not OR. E.g.
+          `p(["view"], ("meta.execution.root", "batch.root"), model_label="app.Root")`
+    - `allow_blank`: If `True`, the check passes when `obj_path` (through the object,
+      not `_context`) names no object: no value, a value that is no id, or the id of
+      an object that no longer exists. This holds for single objects and in lists (`PermissibleFilter`).
     - `global_condition_checker`: An ADDITIONAL check, on top of the usual
       permissions-checking (`user.has_perms`). Is passed the user instance and the
       context object (by default, the values inside the `request` object)
@@ -248,11 +260,14 @@ shortcut. Also, `admin.PermissibleObjectAssignMixin` extends the
       object - e.g. `("is_public", "==", True)`. For `PermissibleFilter`, this is
       also used to filter the queryset down to permitted objects.
     - `model_label`: A fully qualified model label to use a different model class
-      for checks. This is only used if the `obj_path` actually points to the context
-      (e.g. `obj_path="_context.team_id"`) to perform additional permission checks
-      based on the context (i.e. what is inside the request object)
+      for checks. Required if the `obj_path` points to the context
+      (e.g. `obj_path="_context.team_id"`, to check permissions based on what is
+      inside the request object), or its first path runs into a JSON field. With
+      foreign-key paths it may be given, and they must lead to that model.
 - PermDef objects can be combined with each other, either with `|` or `&` - e.g.
-  `PermDef(["view"]) | PermDef(["custom_perm"])`
+  `PermDef(["view"]) | PermDef(["custom_perm"])`. In lists the children's
+  filters combine into one WHERE, so the result still takes `.filter()`,
+  `.order_by()`, `.count()` and slicing.
 
 
 # Example flow

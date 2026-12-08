@@ -44,15 +44,54 @@ jobs:
       - name: Run tests
         run: uv run --all-extras pytest
 
+  # The same suite on both servers: PostgreSQL rejects SQL that SQLite takes,
+  # and each reads JSON and casts ids to text its own way.
+  test-db:
+    name: test (${{ matrix.vendor }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {vendor: postgresql, group: postgres, image: 'postgres:17', port: 5432, health: 'pg_isready -h 127.0.0.1'}
+          - {vendor: mysql, group: mysql, image: 'mysql:8.4', port: 3306, health: 'mysqladmin ping -h 127.0.0.1 -ppermissible'}
+    services:
+      db:
+        image: ${{ matrix.image }}
+        # root on both: pytest-django needs CREATE DATABASE.
+        env:
+          POSTGRES_USER: root
+          POSTGRES_PASSWORD: permissible
+          POSTGRES_DB: permissible
+          MYSQL_ROOT_PASSWORD: permissible
+          MYSQL_DATABASE: permissible
+        ports: ['${{ matrix.port }}:${{ matrix.port }}']
+        options: --health-cmd "${{ matrix.health }}" --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      DB_VENDOR: ${{ matrix.vendor }}
+      DB_PORT: ${{ matrix.port }}
+      DB_USER: root
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+          python-version: '3.12'
+      # The tests app has no migrations: --nomigrations builds every table in
+      # one pass, so its foreign keys to auth exist on these servers.
+      - name: Run tests
+        run: uv run --all-extras --group ${{ matrix.group }} pytest --nomigrations
+
   # Aggregate gate — the ONLY check the branch ruleset requires. Passes only if
   # every needed job succeeded. `if: always()` is required so a failed/skipped
   # upstream job can't let this be skipped (which GitHub treats as passing).
   ci:
     name: ci
-    needs: [lint, test]
+    needs: [lint, test, test-db]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: All required checks passed
         run: |
-          [ "${{ needs.lint.result }}" = "success" ] && [ "${{ needs.test.result }}" = "success" ] || { echo "a required check did not succeed"; exit 1; }
+          [ "${{ needs.lint.result }}" = "success" ] && [ "${{ needs.test.result }}" = "success" ] && [ "${{ needs.test-db.result }}" = "success" ] || { echo "a required check did not succeed"; exit 1; }

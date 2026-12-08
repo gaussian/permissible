@@ -4,10 +4,15 @@ Author: Kut Akdogan & Gaussian Holdings, LLC. (2016-)
 """
 
 import logging
-from typing import Any, Type, Optional, Callable
+from contextlib import suppress
+from typing import Any, Type, Optional, Callable, Sequence, Union
 
 from django.apps import apps
 from django.contrib.auth.models import PermissionsMixin
+from django.core.exceptions import ObjectDoesNotExist, ValidationError
+from django.db.models import Exists, F, OuterRef, Q, TextField, Value
+from django.db.models.fields.json import KeyTextTransform
+from django.db.models.functions import Cast, Coalesce
 
 from .base import BasePermDefObj, BasePermDef
 
@@ -35,7 +40,7 @@ class PermDef(BasePermDef):
     def __init__(
         self,
         short_perm_codes: Optional[list[str]],
-        obj_path: Optional[str] = None,
+        obj_path: Optional[Union[str, Sequence[str]]] = None,
         *,
         obj_filter: Optional[tuple[str, str, Any]] = None,
         global_condition_checker: Optional[Callable[[object, object], bool]] = None,
@@ -49,15 +54,16 @@ class PermDef(BasePermDef):
         input object, excluding the initial class (e.g. "survey.project.team" for a Question
         model). If not provided, the input object will be used. If the first element is "_context",
         then we will try to get the object from the context that is also provided to the check.
+        It may end in a JSONField's keys (e.g. "batch.meta.root": the exact text of the id of
+        a `model_label` object), or be a sequence of paths: the first with a value is checked.
         :param obj_filter: A tuple of strings for additional filtering on the object in the format of (obj_attr, operator, needed_value)). Needed value can also be a path starting with "_context" to get the value from the context (e.g. ("project_id", "==", "_context.project_id")).
         :param global_condition_checker: A function/str that takes the user and additional
         context, and returns a boolean, which is AND'd with the result of user.has_perms to
         return whether permission is successful.
-        :param allow_blank: If True, the obejct permission will pass if the object is None.
+        :param allow_blank: If True, the object permission passes if `obj_path` names no object.
         :param model_label: A string that is the label of the model to be used in the permission
-        check. If not provided, the model of the input object will be used. This should usually
-        be `None` unless you are checking permissions on a model referenced from the context object
-        (i.e. `obj_path` starts with "_context.").
+        check. If not provided, the model of the input object will be used. Required when
+        `obj_path` starts with "_context." or runs into a JSON field.
         """
         self.short_perm_codes = short_perm_codes
         self.obj_filter = obj_filter
@@ -69,21 +75,22 @@ class PermDef(BasePermDef):
         # (if the first element is "_context", then we will try to get the object
         # from the context when it is provided to the check functions)
         self.obj_path = obj_path
-        self.obj_path_chain = obj_path.split(".") if obj_path else []
+        self.obj_paths = (
+            (obj_path,) if isinstance(obj_path, str) else tuple(obj_path or ())
+        )
+        self.obj_path_chain = obj_path.split(".") if isinstance(obj_path, str) else []
         self.key_to_obj_in_context = None
-        if self.obj_path_chain:
-            if self.obj_path_chain[0] == "_context":
-                assert len(self.obj_path_chain) == 2, (
-                    f"If obj_path starts with '_context', it must have exactly one more key in the chain, got {self.obj_path_chain}"
-                )
-                assert self.model_label, (
-                    "If obj_path starts with '_context', model_label must be provided"
-                )
-                self.key_to_obj_in_context = self.obj_path_chain[1]
-            else:
-                assert not self.model_label, (
-                    "Model label should not be provided if using obj_path but not using _context"
-                )
+        if self.obj_path_chain and self.obj_path_chain[0] == "_context":
+            assert len(self.obj_path_chain) == 2, (
+                f"If obj_path starts with '_context', it must have exactly one more key in the chain, got {self.obj_path_chain}"
+            )
+            assert self.model_label, (
+                "If obj_path starts with '_context', model_label must be provided"
+            )
+            self.key_to_obj_in_context = self.obj_path_chain[1]
+        assert isinstance(obj_path, str) or not any(
+            path.startswith("_context.") for path in self.obj_paths
+        ), "A '_context' obj_path cannot be one of a sequence of paths"
 
     def __repr__(self):
         """
@@ -113,10 +120,8 @@ class PermDef(BasePermDef):
             return False
 
         # Try to get the necessary object class
-        if self.model_label:
-            obj_class = apps.get_model(self.model_label)
-        elif self.obj_path:
-            obj_class = obj_class.get_unretrieved_class(self.obj_path)
+        if self.model_label or self.obj_path:
+            obj_class = self._get_obj_class(obj_class)
 
         # Fail if no object class
         if not obj_class:
@@ -140,12 +145,9 @@ class PermDef(BasePermDef):
         """
 
         assert obj, "Object must be provided to check object permissions"
-
-        # Configuration check
-        if not self.key_to_obj_in_context:
-            assert not self.model_label, (
-                f"Cannot use model label ({self.model_label}) for object permissions check if not using '_context' (in `obj_path`) to get the model PK"
-            )
+        assert self.obj_path or not self.model_label, (
+            f"model_label ({self.model_label}) needs an obj_path for object checks"
+        )
 
         # Check the "condition checker" (and fail if it does not pass)
         if not self.check_global_condition(user=user, context=context):
@@ -175,7 +177,7 @@ class PermDef(BasePermDef):
 
         # ...or get by following the attribute path from the input object
         elif self.obj_path:
-            obj = obj.get_unretrieved(self.obj_path)
+            obj = self._find_obj(obj)
 
         # No object was discovered (i.e. via obj_path or context), which means
         # no more checks are possible. The question is whether to allow or deny...
@@ -212,14 +214,10 @@ class PermDef(BasePermDef):
         # If obj_path is set, we need to change our model class by following the path
         obj_query_path = None
         if self.obj_path and not self.key_to_obj_in_context:
-            # eg obj_path = "survey.project.team" for a Question model
-            chain_information = obj_class.resolve_chain(self.obj_path)
-            # obj_class is the final model in the chain
-            # eg Team for the Question model above
-            obj_class = chain_information["final_model_class"]
-            # Query path is the path from the original object for filtering
-            # eg "survey__project__team_id" for the Question model above
-            obj_query_path = chain_information["full_query_path"]
+            # eg obj_path = "survey.project.team" for a Question model: obj_class
+            # is Team, and obj_query_path is "survey__project__team_id"
+            obj_class = self._get_obj_class(obj_class)
+            queryset, obj_query_path, obj_key = self._alias_obj_pk(queryset, obj_class)
             # Get the queryset of all objects
             obj_queryset = obj_class.objects.all()
 
@@ -232,17 +230,20 @@ class PermDef(BasePermDef):
         obj_queryset = self._apply_obj_filter_to_queryset(obj_queryset, context)
 
         # In some cases we don't even need to check perms
-        # If pre-check fails, return an empty queryset, but if it passes, continue
+        # If pre-check fails, return an empty queryset (with allow_blank, only the rows
+        # that name no object), but if it passes, continue
         # without doing perm checking (the reason we don't return immediately if
         # the pre-check succeeds is that we may still need to translate the
         # obj_queryset to the original model's queryset)
         perm_precheck = self._pre_check_perms()
         if perm_precheck is False:
-            return queryset.none()
+            if not (obj_query_path and self.allow_blank):
+                return queryset.none()
+            obj_queryset = obj_queryset.none()
 
         # Pre-check didn't give an auto-success or failure:
         # Filter down to the objects that pass permissions
-        if perm_precheck is None:
+        elif perm_precheck is None:
             perms = obj_class.get_permission_codenames(self.short_perm_codes, True)
             obj_queryset = get_objects_for_user(
                 klass=obj_queryset,
@@ -254,19 +255,86 @@ class PermDef(BasePermDef):
         # If obj_path is set, we need to translate this queryset to the original
         # model's queryset
         if self.obj_path:
-            # Get the queryset of PKs of the objects that pass permissions
-            obj_pks_queryset = obj_queryset.values_list("pk")
-            # Get the query path to the primary key attribute
-            # eg "survey__project__team_id__in" for the Question model above
-            obj_pk_root_query_path = f"{obj_query_path}__in"
             # Filter the original queryset down to the objects that pass permissions
-            queryset = queryset.filter(**{obj_pk_root_query_path: obj_pks_queryset})
+            ids = obj_queryset.values_list(obj_key)
+            permitted = Q(**{f"{obj_query_path}__in": ids})
+            if self.allow_blank:  # or names no object
+                objs = obj_class.objects.alias(_obj_key=obj_key)
+                permitted |= ~Exists(objs.filter(_obj_key=OuterRef(obj_query_path)))
+            queryset = queryset.filter(permitted)
 
         # Otherwise, we can just return the queryset we were manipulating
         else:
             queryset = obj_queryset
 
         return queryset
+
+    def _get_obj_class(self, obj_class: Type[BasePermDefObj]) -> Type[BasePermDefObj]:
+        """The model of the object the paths name; asserts each path leads to it."""
+        if self.model_label:
+            target = apps.get_model(self.model_label)
+        else:
+            target = obj_class.get_unretrieved_class(self.obj_paths[0])
+            assert target, (
+                f"obj_path {self.obj_paths[0]} leads to no model: model_label?"
+            )
+        for path in [] if self.key_to_obj_in_context else self.obj_paths:
+            chain = obj_class.resolve_chain(path)
+            final = target if "json_at" in chain else chain["final_model_class"]
+            assert final and (issubclass(final, target) or issubclass(target, final)), (
+                f"obj_path {path} must lead to {target._meta.label}"
+            )
+        return target
+
+    def _find_obj(self, obj: BasePermDefObj) -> Optional[BasePermDefObj]:
+        """The object the first path with a value names. None if that value is no id,
+        or if the object is gone (with allow_blank)."""
+        target = self._get_obj_class(obj.__class__)
+        with suppress(TypeError, ValueError, ObjectDoesNotExist, ValidationError):
+            pks = (self._read_pk(obj, path, target) for path in self.obj_paths)
+            pk = next((pk for pk in pks if pk is not None), None)
+            found = target.objects.filter(pk=pk)  # raises if pk is no id
+            if pk is None or (self.allow_blank and not found.exists()):
+                return None
+            return found.first() if self.obj_filter else target(pk=pk)
+        return None
+
+    @staticmethod
+    def _read_pk(obj: BasePermDefObj, path: str, target: Type[BasePermDefObj]) -> Any:
+        """The id `path` names on `obj`, or None if it holds no value."""
+        chain = obj.resolve_chain(path)
+        if "json_at" not in chain:
+            return getattr(obj.get_unretrieved(path), "pk", None)
+        keys, value, at = path.split("."), obj, chain["json_at"]
+        unset = not getattr(obj, obj._meta.get_field(keys[0]).attname)
+        if unset and obj.pk is not None:  # built from its id: read the row, as FKs do
+            rows = obj.__class__.objects.filter(pk=obj.pk)
+            value = rows.values_list("__".join(keys[: at + 1]), flat=True).first()
+        else:
+            for key in keys[: at + 1]:  # foreign keys, then the JSON field
+                value = getattr(value, key, None)
+        for key in keys[at + 1 :]:  # keys in its value
+            value = value.get(key) if isinstance(value, dict) else None
+        pk = target._meta.pk.to_python(value)  # None stays None
+        if str(pk) != str(value):  # lists match the id's exact text
+            raise ValidationError(f"{value!r} is not an id")
+        return pk
+
+    def _alias_obj_pk(self, queryset, target):
+        """(queryset, lookup of each row's `target` id, what it matches on `target`).
+        JSON ids, and sequences of paths (the first with a value), match as text."""
+        chains = [queryset.model.resolve_chain(path) for path in self.obj_paths]
+        if len(chains) == 1 and "json_at" not in chains[0]:  # one foreign key
+            return queryset, chains[0]["full_query_path"], F("pk")
+        texts = []  # as text, even where a database reads a JSON number as a number
+        for path, chain in zip(self.obj_paths, chains):
+            lookup, _, key = path.rpartition(".")
+            json_value = KeyTextTransform(key, lookup.replace(".", "__"))
+            value = json_value if "json_at" in chain else F(chain["full_query_path"])
+            texts.append(Cast(value, TextField()))
+        obj_id = Coalesce(*texts, Value(None), output_field=TextField())
+        queryset = queryset.alias(_permissible_obj_id=obj_id)
+        return queryset, "_permissible_obj_id", Cast("pk", TextField())
 
     def _check_obj_filter(
         self,
@@ -398,7 +466,7 @@ class PermDef(BasePermDef):
         # Obj path is set (i.e. a chain of attributes)...
         if self.obj_path:
             assert obj, "Object must be provided to get object from"
-            return obj.get_unretrieved(self.obj_path)
+            return self._find_obj(obj)
 
         # Getter function is not set - return the original object
         return obj
