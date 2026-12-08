@@ -305,10 +305,15 @@ class PermDef(BasePermDef):
         chain = obj.resolve_chain(path)
         if "json_at" not in chain:
             return getattr(obj.get_unretrieved(path), "pk", None)
-        keys, value = path.split("."), obj
-        for key in keys[: chain["json_at"] + 1]:  # foreign keys, then the JSON field
-            value = getattr(value, key, None)
-        for key in keys[chain["json_at"] + 1 :]:  # keys in its value
+        keys, value, at = path.split("."), obj, chain["json_at"]
+        unset = not getattr(obj, obj._meta.get_field(keys[0]).attname)
+        if unset and obj.pk is not None:  # built from its id: read the row, as FKs do
+            rows = obj.__class__.objects.filter(pk=obj.pk)
+            value = rows.values_list("__".join(keys[: at + 1]), flat=True).first()
+        else:
+            for key in keys[: at + 1]:  # foreign keys, then the JSON field
+                value = getattr(value, key, None)
+        for key in keys[at + 1 :]:  # keys in its value
             value = value.get(key) if isinstance(value, dict) else None
         pk = target._meta.pk.to_python(value)  # None stays None
         if str(pk) != str(value):  # lists match the id's exact text

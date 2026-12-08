@@ -9,7 +9,9 @@
   The id is matched as its exact text (`5`, `"5"`, `str(uuid)`), so any other
   value names no object and cannot fail the list query. Lists match a JSON id to
   a UUID primary key on PostgreSQL only. A JSON field sent as form data is parsed
-  when `make_obj_from_data` builds the object to check, as DRF parses it.
+  when `make_obj_from_data` builds the object to check, as DRF parses it. An object
+  built from just its id (as `data_paths` lists are) reads the JSON from its row,
+  as a foreign-key path reads its key.
 - `obj_path` may be a sequence of paths: the first path with a value is the one
   checked, even if it names no object (precedence, not OR). A list uses
   `Coalesce` of the paths. A plain string behaves as before.

@@ -397,6 +397,21 @@ def test_json_path_through_a_missing_fk(user):
         assert perm.check_obj(obj, user) == allow_blank
 
 
+# An object built from just its id (data_paths "transform_flat_list_with_key")
+def test_json_path_on_an_object_built_from_its_id(targets, user):
+    granted, other, _ = targets
+    batch = PathBatch.objects.create(meta={"root": other})
+    item = PathItem.objects.create(name="i", meta={"root": other}, batch=batch)
+    (obj,) = PathItem.make_objs_from_data([{"id": item.pk}])
+    for path in ("meta.root", "batch.meta.root"):
+        perm = p(["view"], path, model_label=TARGET, allow_blank=True)
+        assert not perm.check_obj(obj, user)
+    assert p(["view"], "meta.root", model_label=TARGET).check_obj(
+        PathItem.make_objs_from_data([{"id": item.pk, "meta": {"root": granted}}])[0],
+        user,
+    )
+
+
 def test_fk_to_a_proxy_with_the_concrete_label(targets, user):
     granted, other, _ = targets
     PathItem.objects.create(name="granted", proxy_target_id=granted)
