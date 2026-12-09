@@ -54,6 +54,7 @@ class DummyObj(DummyShortPermsMixin):
     _meta = type("Meta", (), {"app_label": "testapp", "model_name": "dummy"})
     # Replace the @property @classmethod with descriptor
     objects = MockManager()
+    _base_manager = MagicMock(name="_base_manager")  # what guardian gets for one perm
 
     def __init__(self, pk, allowed=True, **kwargs):
         self.pk = pk
@@ -258,12 +259,11 @@ class TestPermDef(unittest.TestCase):
     def test_filter_queryset_basic(self, mock_get_objects_for_user):
         # Test the basic filtering functionality
         # Setup mocks
-        queryset = MagicMock(spec=QuerySet)
+        queryset = MagicMock(spec=QuerySet, _fields=None)  # no values()
+        queryset.query.distinct = False
+        queryset.all.return_value = queryset
         model = DummyObj
         queryset.model = model
-
-        # Configure the mock to return the same queryset
-        mock_get_objects_for_user.return_value = queryset
 
         # Create PermDef and test
         perm_def = PermDef(short_perm_codes=["view"])
@@ -271,9 +271,13 @@ class TestPermDef(unittest.TestCase):
 
         result = perm_def.filter_queryset(queryset, user)
 
-        # Verify get_objects_for_user was called correctly
+        # Guardian gets the base manager; the queryset takes guardian's filter
         mock_get_objects_for_user.assert_called_once()
-        self.assertEqual(result, queryset)
+        kwargs = mock_get_objects_for_user.call_args.kwargs
+        self.assertIs(kwargs["klass"], DummyObj._base_manager)
+        permitted = mock_get_objects_for_user.return_value
+        queryset.__and__.assert_called_once_with(permitted.order_by.return_value)
+        self.assertEqual(result, queryset.__and__.return_value)
 
     # Change this test to patch the correct path
     @patch(
@@ -312,13 +316,13 @@ class TestPermDef(unittest.TestCase):
         # Test filtering with obj_filter
         # Setup mocks
         queryset = MagicMock(spec=QuerySet)
+        queryset.all.return_value = queryset
         model = DummyObj
         queryset.model = model
 
-        filtered_by_status = MagicMock(spec=QuerySet)
+        filtered_by_status = MagicMock(spec=QuerySet, _fields=None)  # no values()
+        filtered_by_status.query.distinct = False
         queryset.filter.return_value = filtered_by_status
-
-        mock_get_objects_for_user.return_value = filtered_by_status
 
         # Create PermDef with obj_filter and test
         perm_def = PermDef(
@@ -328,10 +332,14 @@ class TestPermDef(unittest.TestCase):
 
         result = perm_def.filter_queryset(queryset, user)
 
-        # Verify the filter was applied
+        # Verify the filter was applied, then guardian's
         queryset.filter.assert_called_once_with(status="public")
         mock_get_objects_for_user.assert_called_once()
-        self.assertEqual(result, filtered_by_status)
+        permitted = mock_get_objects_for_user.return_value
+        filtered_by_status.__and__.assert_called_once_with(
+            permitted.order_by.return_value
+        )
+        self.assertEqual(result, filtered_by_status.__and__.return_value)
 
     def test_empty_short_perm_codes(self):
         # Test that empty short_perm_codes always passes

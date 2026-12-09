@@ -55,6 +55,7 @@ class DummyModel(PermissibleMixin):
 
     # Mock objects manager
     objects = MockManager()
+    _base_manager = MagicMock(name="_base_manager")  # what guardian gets for one perm
 
     @classmethod
     def get_policies(cls):
@@ -118,6 +119,9 @@ class TestPermissibleFilter(TestCase):
         # Create a basic queryset and view
         self.queryset = MagicMock(spec=QuerySet)
         self.queryset.model = DummyModel
+        self.queryset._fields = None  # a plain queryset: no values(), not distinct
+        self.queryset.query.distinct = False
+        self.queryset.all.return_value = self.queryset
         self.view = DummyView(queryset=self.queryset)
 
     def _make_request(self, method="get", path="/", user=None, **kwargs):
@@ -152,8 +156,11 @@ class TestPermissibleFilter(TestCase):
                     self.request, self.queryset, self.view
                 )
 
-        # Verify the filtered queryset was returned
-        self.assertEqual(result, filtered_queryset)
+        # The queryset takes guardian's filter
+        self.assertEqual(result, self.queryset.__and__.return_value)
+        self.queryset.__and__.assert_called_once_with(
+            filtered_queryset.order_by.return_value
+        )
         # Verify get_objects_for_user was called
         mock_get_objects.assert_called_once()
 
@@ -232,9 +239,9 @@ class TestPermissibleFilter(TestCase):
         # Verify make_context_from_request was called
         mock_make_context.assert_called_once_with(self.request)
 
-        # Verify get_objects_for_user was called and returned result is as expected
+        # Verify get_objects_for_user was called, and the queryset takes its filter
         mock_get_objects.assert_called_once()
-        self.assertEqual(result, filtered_queryset)
+        self.assertEqual(result, self.queryset.__and__.return_value)
 
     def test_filter_queryset_with_different_actions(self):
         """Test filtering with various view actions"""
@@ -291,14 +298,14 @@ class TestPermissibleFilter(TestCase):
                         call_kwargs = mock_get_objects.call_args[
                             1
                         ]  # Get the kwargs dict
-                        self.assertEqual(call_kwargs["klass"], self.queryset)
+                        self.assertIs(call_kwargs["klass"], DummyModel._base_manager)
                         self.assertEqual(call_kwargs["user"], self.user)
                         self.assertEqual(
                             call_kwargs["perms"], ["testapp.view_dummymodel"]
                         )
                         self.assertEqual(call_kwargs["accept_global_perms"], False)
-                        # Check the result is the filtered queryset
-                        self.assertEqual(result, filtered_queryset)
+                        # The queryset takes guardian's filter
+                        self.assertEqual(result, self.queryset.__and__.return_value)
 
 
 if __name__ == "__main__":

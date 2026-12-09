@@ -1,5 +1,7 @@
 import unittest
+from operator import and_, or_
 from unittest.mock import MagicMock
+import pytest
 from django.db.models.query import QuerySet
 
 from permissible.perm_def import PermDef
@@ -213,6 +215,58 @@ class TestCompositePermDef(unittest.TestCase):
             queryset.none.return_value = none_qs
             result = composite.filter_queryset(queryset, self.user, self.context)
             self.assertEqual(result, none_qs)
+
+
+A, B, C = PermDef(["a"]), PermDef(["b"]), PermDef(["c"])
+
+
+def tree(perm):
+    """`perm` as nested `(operator, [children])`, with each leaf as the very object."""
+    if isinstance(perm, CompositePermDef):
+        return perm.operator, [tree(child) for child in perm.perm_defs]
+    return perm
+
+
+@pytest.mark.parametrize(
+    "perm, expected",
+    [
+        # A PermDef on either side of a composite (`PermDef & composite` used to raise)
+        (C & (A | B), ("and", [C, ("or", [A, B])])),
+        ((A | B) & C, ("and", [("or", [A, B]), C])),
+        (C | (A & B), ("or", [C, ("and", [A, B])])),
+        ((A & B) | C, ("or", [("and", [A, B]), C])),
+        # The same operator flattens on either side, so nesting never reaches SQL
+        (C & (A & B), ("and", [C, A, B])),
+        ((A & B) & C, ("and", [A, B, C])),
+        (C | (A | B), ("or", [C, A, B])),
+        ((A | B) | C, ("or", [A, B, C])),
+        ((A & B) & (C & A), ("and", [A, B, C, A])),
+        ((A | B) | (C | A), ("or", [A, B, C, A])),
+        ((A | B) & (C | A), ("and", [("or", [A, B]), ("or", [C, A])])),
+        ((A & B) | (C & A), ("or", [("and", [A, B]), ("and", [C, A])])),
+        (CompositePermDef([A, B], "and") & C, ("and", [A, B, C])),
+        (C & CompositePermDef([A, B], "and"), ("and", [C, A, B])),
+        (A & A, ("and", [A, A])),
+    ],
+)
+def test_operators_build_the_tree(perm, expected):
+    assert tree(perm) == expected
+
+
+def test_operators_leave_their_operands_alone():
+    left, right = A & B, B & C
+    left & right, right | left, C & left, left | C
+    assert (tree(left), tree(right)) == (("and", [A, B]), ("and", [B, C]))
+
+
+@pytest.mark.parametrize("perm", [A, A | B, A & B])
+@pytest.mark.parametrize("other", [42, "view", None, [A], {A}])
+@pytest.mark.parametrize("op", [and_, or_])
+def test_operators_reject_non_perm_defs_on_either_side(perm, other, op):
+    with pytest.raises(TypeError):
+        op(perm, other)
+    with pytest.raises(TypeError):
+        op(other, perm)
 
 
 if __name__ == "__main__":
