@@ -122,10 +122,11 @@ class CompositePermDef(BasePermDef):
             return queryset.none()
 
         if self.operator == "or":
+            queryset = queryset.all()  # a view may pass a Manager
             # Children filter a bare queryset: `queryset`'s WHERE is ANDed once, after,
             # not copied into each OR branch (`&` refuses values(): those keep copies)
             bare = queryset._fields is None
-            base = queryset.model._base_manager.all() if bare else queryset
+            base = queryset.model._base_manager.order_by() if bare else queryset
             if bare and queryset.query.distinct:
                 base = base.distinct(*queryset.query.distinct_fields)
             permitted = base.none()

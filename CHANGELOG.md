@@ -14,6 +14,13 @@
   join the same table, the join appears twice (Django never reuses a join when
   it ANDs querysets); each subquery still runs once. A `values()` queryset, which
   Django will not AND, still gets the copies.
+- Faster lists: a one-permission `PermDef` passes guardian the base manager, not
+  the queryset to list, and ANDs guardian's WHERE onto that queryset. Handed a
+  queryset, guardian matched every permission row against every row of it, as
+  text. Rows the default manager hides stay listed if the queryset holds them. A
+  `values()` or `distinct` queryset gets the permitted ids as a subquery; two or
+  more perms go to guardian as before.
+  Timings: `tests/benchmarks/README.md`.
 - `PermDef(obj_path=...)` may run into a `JSONField`: after any foreign keys, a
   JSON field name is followed by keys (not array indexes), and the value at the
   last key is the id of an object of the model `model_label` names (`model_label`
