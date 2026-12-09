@@ -224,7 +224,7 @@ class PermDef(BasePermDef):
         # If obj_path is not set, we don't need to change our model class and can
         # use the original queryset
         else:
-            obj_queryset = queryset
+            obj_queryset = queryset.all()  # a view may pass a Manager
 
         # Apply the self.obj_filter
         obj_queryset = self._apply_obj_filter_to_queryset(obj_queryset, context)
@@ -245,12 +245,23 @@ class PermDef(BasePermDef):
         # Filter down to the objects that pass permissions
         elif perm_precheck is None:
             perms = obj_class.get_permission_codenames(self.short_perm_codes, True)
-            obj_queryset = get_objects_for_user(
-                klass=obj_queryset,
-                user=user,
-                perms=perms,
-                accept_global_perms=False,
-            )
+            if not user.is_superuser:  # guardian gives a superuser every object
+                # One perm: pass the base manager, not the queryset, which guardian
+                # matches row by row as text; `&` its WHERE (PostgreSQL misjudges pk__in)
+                one = len(perms) == 1
+                permitted = get_objects_for_user(
+                    klass=obj_class._base_manager if one else obj_queryset,
+                    user=user,
+                    perms=perms,
+                    accept_global_perms=False,
+                )
+                if not one:
+                    obj_queryset = permitted
+                elif obj_queryset._fields is None and not obj_queryset.query.distinct:
+                    # else `&` takes the base manager's order; a distinct one raises here
+                    obj_queryset &= permitted.order_by()
+                else:  # `&` refuses values() and distinct querysets
+                    obj_queryset = obj_queryset.filter(pk__in=permitted.values("pk"))
 
         # If obj_path is set, we need to translate this queryset to the original
         # model's queryset
@@ -490,44 +501,6 @@ class PermDef(BasePermDef):
     def iter_perm_defs(self):
         """Yield myself so I acts like a 1-element collection."""
         yield self
-
-    def __or__(self, other):
-        """
-        Overloaded | operator for combining permissions with OR logic.
-
-        This allows for a more readable syntax when combining permission definitions:
-        `perm1 | perm2` instead of `CompositePermDef([perm1, perm2], "or")`
-
-        Args:
-            other: Another PermDef instance to combine with this one
-
-        Returns:
-            CompositePermDef: A new composite with OR logic
-        """
-        from .composite import CompositePermDef
-
-        if not isinstance(other, PermDef):
-            return NotImplemented
-        return CompositePermDef([self, other], "or")
-
-    def __and__(self, other):
-        """
-        Overloaded & operator for combining permissions with AND logic.
-
-        This allows for a more readable syntax when combining permission definitions:
-        `perm1 & perm2` instead of `CompositePermDef([perm1, perm2], "and")`
-
-        Args:
-            other: Another PermDef instance to combine with this one
-
-        Returns:
-            CompositePermDef: A new composite with AND logic
-        """
-        from .composite import CompositePermDef
-
-        if not isinstance(other, PermDef):
-            return NotImplemented
-        return CompositePermDef([self, other], "and")
 
 
 # Shorthand alias for the class

@@ -122,10 +122,21 @@ class CompositePermDef(BasePermDef):
             return queryset.none()
 
         if self.operator == "or":
-            permitted = queryset.none()
+            queryset = queryset.all()  # a view may pass a Manager
+            # Children filter a bare queryset: `queryset`'s WHERE is ANDed once, after,
+            # not copied into each OR branch (`&` refuses values(): those keep copies)
+            bare = queryset._fields is None
+            base = queryset.model._base_manager.order_by() if bare else queryset
+            if bare and queryset.query.distinct:
+                base = base.distinct(*queryset.query.distinct_fields)
+            permitted = base.none()
             for perm_def in self.perm_defs:
-                permitted |= perm_def.filter_queryset(queryset, user, context=context)
-            return permitted
+                permitted |= perm_def.filter_queryset(base, user, context=context)
+            if not bare:
+                return permitted
+            return (
+                queryset.none() if permitted.query.is_empty() else queryset & permitted
+            )
         for perm_def in self.perm_defs:
             queryset = perm_def.filter_queryset(queryset, user, context=context)
             # Stop at a child that returns none(), as check_obj does: the rest may rely on it
@@ -145,45 +156,3 @@ class CompositePermDef(BasePermDef):
         """
         for perm_def in self.perm_defs:
             yield from perm_def.iter_perm_defs()
-
-    def __or__(self, other):
-        """
-        Overloaded | operator for combining permissions with OR logic.
-
-        This allows for a more readable syntax when combining permission definitions:
-        `perm1 | perm2` instead of `CompositePermDef([perm1, perm2], "or")`
-
-        Args:
-            other: Another PermDef instance to combine with this one
-
-        Returns:
-            CompositePermDef: A new composite with OR logic
-        """
-        # If self is already an OR composite, flatten the structure by adding to the existing list
-        # This prevents unnecessary nesting of composites which would affect performance
-        if self.operator == "or":
-            new_list = self.perm_defs + [other]
-        else:
-            new_list = [self, other]
-        return CompositePermDef(new_list, "or")
-
-    def __and__(self, other):
-        """
-        Overloaded & operator for combining permissions with AND logic.
-
-        This allows for a more readable syntax when combining permission definitions:
-        `perm1 & perm2` instead of `CompositePermDef([perm1, perm2], "and")`
-
-        Args:
-            other: Another PermDef instance to combine with this one
-
-        Returns:
-            CompositePermDef: A new composite with AND logic
-        """
-        # If self is already an AND composite, flatten the structure by adding to the existing list
-        # This prevents unnecessary nesting of composites which would affect performance
-        if self.operator == "and":
-            new_list = self.perm_defs + [other]
-        else:
-            new_list = [self, other]
-        return CompositePermDef(new_list, "and")
