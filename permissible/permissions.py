@@ -6,8 +6,11 @@ Author: Kut Akdogan & Gaussian Holdings, LLC. (2016-)
 from __future__ import annotations
 
 import logging
+from contextlib import suppress
+from copy import copy
 from typing import TYPE_CHECKING, Type
 
+from django.core.exceptions import ValidationError
 from django.http import Http404
 from rest_framework import exceptions, permissions
 
@@ -132,6 +135,10 @@ class PermissiblePerms(CheckViewConfigMixin, permissions.DjangoModelPermissions)
         Object-specific permissions check. Runs for any actions where the
         primary key is present (e.g. "retrieve", "update", "destroy").
 
+        On a detail action whose body changes or clears a foreign key (or a JSON
+        field that names the object to check), the action's policy must pass twice:
+        on the record as it is, and as the body would make it.
+
         Return `True` if permission is granted, `False` otherwise.
 
         All permissions checks (including this AND `has_permission` above)
@@ -146,6 +153,7 @@ class PermissiblePerms(CheckViewConfigMixin, permissions.DjangoModelPermissions)
         model_cls = queryset.model
         user = request.user
         context = make_context_from_request(request)
+        after = copy(obj)  # before a policy fills its cached properties
 
         # Check if user has permission to do this action on this object
         if not obj.has_object_permission(
@@ -187,4 +195,28 @@ class PermissiblePerms(CheckViewConfigMixin, permissions.DjangoModelPermissions)
             # Has read permissions.
             return False
 
-        return True
+        data = request.data
+        if not (self.is_detail_view(view) and data and isinstance(data, dict)):
+            return True
+        # What names an object: a foreign key, or a JSON field some obj_path runs into
+        policy = obj.get_object_perm_def(view.action)  # a superuser needs none
+        perm_defs = policy.iter_perm_defs() if policy else ()
+        roots = {path.split(".")[0] for perm in perm_defs for path in perm.obj_paths}
+        changed = {}
+        for f in obj._meta.concrete_fields:
+            keys = {f.name, f.attname} & data.keys()
+            is_fk = f.is_relation and not f.remote_field.parent_link
+            if not keys or not (is_fk or f.name in roots):
+                continue
+            sent = copy(data)  # the copy of a form is a form, whose JSON is parsed
+            for key in data.keys() - keys:
+                del sent[key]
+            new = getattr(obj.make_obj_from_data(sent), f.attname) or None
+            with suppress(ValidationError):  # not an id: the policy decides
+                new = f.to_python(new)
+            if new != (getattr(obj, f.attname) or None):
+                setattr(after, f.attname, new)
+                changed[f.name] = changed[f.attname] = new
+        # `user` after `changed`: a foreign key named "user" must not hide the user
+        context.update(changed, request=request, user=user, saved=obj)
+        return not changed or after.has_object_permission(user, view.action, context)

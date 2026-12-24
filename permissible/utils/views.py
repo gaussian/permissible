@@ -64,6 +64,9 @@ def make_context_from_request(request: Request) -> Optional[Dict[str, Any]]:
                 if key not in context:
                     context[key] = value
 
+    # `saved` is the record as it is: never the request's to say
+    context.pop("saved", None)
+
     # Add the request itself to the context
     context["request"] = request
 

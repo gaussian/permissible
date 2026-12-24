@@ -3,6 +3,7 @@ import re
 from contextlib import suppress
 from typing import Any, Optional, Type, Union
 
+from django.core.exceptions import PermissionDenied
 from django.db import models
 from django.http import QueryDict
 
@@ -55,8 +56,9 @@ class LazyModelResolverMixin(object):
         # return None - this is not an error, we just can't proceed.
         if not root_pk:
             # Get our own PK - if we don't have one (i.e. not created yet), we
-            # can't fetch anything
-            if getattr(self, self._meta.pk.attname) is None:
+            # can't fetch anything. If we came from the database, null is the value.
+            loaded = self._state.db and not self._state.adding
+            if getattr(self, self._meta.pk.attname) is None or loaded:
                 return None
             # If we don't have the needed FK on `self`, fetch JUST that column
             # from the DB using this object's pk. This avoids loading the whole row.
@@ -227,28 +229,22 @@ class LazyModelResolverMixin(object):
         in the data that are valid fields for the model, and creates an object
         with those fields.
 
-        No validation is done, and no database queries are made.
+        No validation is done, and no database queries are made. A foreign key
+        given two different ids (`team` and `team_id`) raises `PermissionDenied`.
         """
-        valid_fields = [
-            f
-            for f in cls._meta.get_fields()
-            if not isinstance(f, (models.ForeignObjectRel, models.ManyToManyField))
-        ]
-        valid_dict_key_to_field_name = {f.name: f.attname for f in valid_fields}
-        valid_dict_key_to_field_name.update(
-            {f.attname: f.attname for f in valid_fields}
-        )
+        valid_fields = cls._meta.concrete_fields
+        names = {key: f.attname for f in valid_fields for key in (f.name, f.attname)}
         form = isinstance(obj_dict, QueryDict)
-        obj_dict = {
-            valid_dict_key_to_field_name[f]: v
-            for f, v in obj_dict.items()
-            if f in valid_dict_key_to_field_name
-        }
+        sent = [(names[key], v) for key, v in obj_dict.items() if key in names]
+        ids = [(name, v) for name, v in sent if v and not isinstance(v, dict)]
+        if len({(name, str(v)) for name, v in ids}) > len(dict(ids)):
+            raise PermissionDenied("Two different ids for one foreign key")
+        obj_dict = dict(sent + ids)  # an empty value or nested object hides no id
         # Form data carries a JSON field as text, which DRF parses: so do we
         for f in valid_fields:
             if form and isinstance(f, models.JSONField) and f.attname in obj_dict:
-                with suppress(ValueError, TypeError):  # TypeError: a file upload
-                    obj_dict[f.attname] = json.loads(obj_dict[f.attname])
+                with suppress(ValueError):  # str: DRF parses the name of a file upload
+                    obj_dict[f.attname] = json.loads(str(obj_dict[f.attname]))
         obj = cls(**obj_dict)
         if obj_dict.get("id"):
             obj._state.adding = False
