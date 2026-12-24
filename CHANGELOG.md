@@ -22,10 +22,11 @@
   request's body or query no longer reaches the context.
 - Fix: a malformed id behind an `obj_path` of `_context.<key>`, and an `obj_filter`
   through a foreign key that is null or names no object, fail the check; they used
-  to be a 500.
-- Fix: an `obj_filter` on the object's own foreign key (`("team_id", "!=", 5)`)
-  compares ids, not their text. On create, an id sent as `"5"`, as every form does,
-  passed `!=` and failed `==`. An object given for the id now works, as in lists.
+  to be a 500. So does an id that JSON reads as infinity (`1e999`).
+- Fix: an `obj_filter` on an id (`("team_id", "!=", 5)`, `("project.team_id", ...)`,
+  `("pk", ...)`) compares ids, not their text. On create, an id sent as `"5"`, as
+  every form does, passed `!=` and failed `==`. An object given for the id is read as
+  its id.
 - `make_obj_from_data` ignores generic foreign keys and generic relations; it used
   to raise on them.
 - A null foreign key on a record loaded from the database is not read again.

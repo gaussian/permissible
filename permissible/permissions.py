@@ -212,7 +212,7 @@ class PermissiblePerms(CheckViewConfigMixin, permissions.DjangoModelPermissions)
             for key in data.keys() - keys:
                 del sent[key]
             new = getattr(obj.make_obj_from_data(sent), f.attname) or None
-            with suppress(ValidationError):  # not an id: the policy decides
+            with suppress(OverflowError, ValidationError):  # the policy decides
                 new = f.to_python(new)
             if new != (getattr(obj, f.attname) or None):
                 setattr(after, f.attname, new)

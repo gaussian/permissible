@@ -85,6 +85,13 @@ class MoveSubItem(MoveItem):
         app_label = "tests"
 
 
+class MoveProfile(PermissibleMixin, models.Model):
+    item = models.OneToOneField(MoveItem, primary_key=True, on_delete=models.CASCADE)
+
+    class Meta:
+        app_label = "tests"
+
+
 class MoveItemSerializer(serializers.ModelSerializer):
     team_id = serializers.PrimaryKeyRelatedField(
         source="team", queryset=MoveTeam.objects.all(), required=False, allow_null=True
@@ -150,6 +157,7 @@ def send(user, item):
 
 # One foreign key, one id
 
+TEAM = "tests.MoveTeam"
 NO_IDS = ["", None, {}, {"id": 2}]
 
 
@@ -375,6 +383,79 @@ def test_not_an_id(item, send, monkeypatch, bad):
         p([], obj_filter=("label.pk", "!=", -1)),
     ):
         assert not policy.check_obj(MoveItem(label_id=bad), None, {"label": bad})
+
+
+@pytest.mark.parametrize(
+    "body, policy",
+    [
+        ('{"team_id": 1e999}', p(["change"], "team")),
+        ('{"team_id": 1e999}', p([], obj_filter=("team_id", "!=", -1))),
+        ('{"parent": 1e999}', p(["change"], "parent.team")),
+        ('{"parent": 1e999}', p([], obj_filter=("parent.team_id", "!=", -1))),
+        ('{"meta": {"team": 1e999}}', p(["change"], "meta.team", model_label=TEAM)),
+        ('{"team": 1e999}', p(["change"], "_context.team", model_label=TEAM)),
+    ],
+)
+@pytest.mark.parametrize("method", ["patch", "post"])
+def test_infinity_is_no_id(item, user, monkeypatch, body, policy, method):
+    """JSON reads 1e999 as infinity, which int() refuses with an OverflowError."""
+    actions = ("create", "partial_update")
+    rules = {"retrieve": ALLOW_ALL, **dict.fromkeys(actions, policy)}
+    policies = {"global": dict.fromkeys(actions, ALLOW_ALL), "object": rules}
+    monkeypatch.setattr(MoveItem, "get_policies", lambda: policies)
+    query = f"/x/?team={item.team_id}"  # so that an edit passes its first check
+    request = getattr(APIRequestFactory(), method)(
+        query, body, content_type="application/json"
+    )
+    force_authenticate(request, user)
+    view = MoveItemViewSet.as_view({"patch": "partial_update", "post": "create"})
+    detail = {"pk": item.pk} if method == "patch" else {}
+    assert view(request, **detail).status_code == 403
+
+
+def test_infinity_in_a_key_nothing_uses(item, user, monkeypatch):
+    request = APIRequestFactory().patch(
+        "/x/", '{"defaulted": 1e999}', content_type="application/json"
+    )
+    force_authenticate(request, user)
+    view = MoveItemViewSet.as_view({"patch": "partial_update"})
+    assert view(request, pk=item.pk).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "path", ["team_id", "team.id", "team.pk", "parent.team_id", "parent.team.pk"]
+)
+def test_obj_filter_compares_ids_at_the_end_of_a_path(teams, item, path):
+    home, granted, _ = teams
+    for team, same in [(home, True), (granted, False)]:
+        for needed in (team.pk, str(team.pk), team):
+            for operator, passes in [("==", same), ("!=", not same)]:
+                policy = p([], obj_filter=(path, operator, "_context.x"))
+                assert policy.check_obj(item, None, {"x": needed}) is passes
+
+
+@pytest.mark.parametrize("path", ["pk", "id"])
+def test_obj_filter_compares_the_objects_own_id(item, path):
+    for needed, same in [(str(item.pk), True), (item, True), (str(item.pk + 1), False)]:
+        for operator, passes in [("==", same), ("!=", not same)]:
+            policy = p([], obj_filter=(path, operator, "_context.x"))
+            assert policy.check_obj(item, None, {"x": needed}) is passes
+
+
+@pytest.mark.parametrize("path", ["pk", "item_id"])
+def test_obj_filter_takes_an_object_whose_key_is_one_to_one(path):
+    mine, other = MoveProfile(item_id=1), MoveProfile(item_id=2)
+    for needed, same in [(mine, True), (MoveItem(pk=1), True), (other, False)]:
+        for operator, passes in [("==", same), ("!=", not same)]:
+            policy = p([], obj_filter=(path, operator, "_context.x"))
+            assert policy.check_obj(mine, None, {"x": needed}) is passes
+
+
+def test_obj_filter_where_a_package_wraps_the_foreign_key(monkeypatch):
+    item = MoveItem(team_id="5")  # as django-model-utils' FieldTracker does
+    monkeypatch.setattr(MoveItem, "team_id", property(lambda self: "5"))
+    assert not p([], obj_filter=("team_id", "!=", 5)).check_obj(item, None)
+    assert p([], obj_filter=("team_id", "==", 5)).check_obj(item, None)
 
 
 def test_obj_filter_reads_the_new_id_as_the_database_would(teams, send, monkeypatch):
