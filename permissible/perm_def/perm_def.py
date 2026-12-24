@@ -10,7 +10,7 @@ from typing import Any, Type, Optional, Callable, Sequence, Union
 from django.apps import apps
 from django.contrib.auth.models import PermissionsMixin
 from django.core.exceptions import ObjectDoesNotExist, ValidationError
-from django.db.models import Exists, F, OuterRef, Q, TextField, Value
+from django.db.models import Exists, F, Model, OuterRef, Q, TextField, Value
 from django.db.models.fields.json import KeyTextTransform
 from django.db.models.fields.related_descriptors import ForeignKeyDeferredAttribute
 from django.db.models.functions import Cast, Coalesce
@@ -372,7 +372,12 @@ class PermDef(BasePermDef):
                     current_value = getattr(current_value, attr)
                 fk = getattr(type(obj), obj_attr, None)
                 if isinstance(fk, ForeignKeyDeferredAttribute):  # "team_id"
-                    fk.field.to_python(current_value or None)  # raises if no id
+                    # A request may send an id as text. Raises if it is no id
+                    current_value = fk.field.to_python(current_value or None)
+                    if isinstance(needed_value, Model):
+                        key = fk.field.target_field.attname
+                        needed_value = getattr(needed_value, key)
+                    needed_value = fk.field.to_python(needed_value)
             except (ObjectDoesNotExist, TypeError, ValueError, ValidationError):
                 return False  # a foreign key that names no object
             if current_value is None and operator in (">", "<"):

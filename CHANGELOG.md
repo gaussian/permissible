@@ -14,14 +14,18 @@
   and `team_id`) gets a 403, on create too; the last one used to be checked. An id
   beside an empty value or a nested object is the one checked, in either order.
 - **Behavior change, `allow_blank=True`:** a foreign key given a value that is not an
-  id now fails the check (403), on create too. It counted as blank, so a slug that the
-  serializer accepts was saved unchecked. In a JSON field it still counts as blank.
+  id now fails the check (403), on create too, except where ids are text. It counted
+  as blank, so a slug that the serializer accepts was saved unchecked. In a JSON field
+  it still counts as blank.
 - `_context.saved` is the record before the action, for policies such as "needs
   `add_on` only when the team changes" (see the README). A `saved` key in the
   request's body or query no longer reaches the context.
 - Fix: a malformed id behind an `obj_path` of `_context.<key>`, and an `obj_filter`
   through a foreign key that is null or names no object, fail the check; they used
   to be a 500.
+- Fix: an `obj_filter` on the object's own foreign key (`("team_id", "!=", 5)`)
+  compares ids, not their text. On create, an id sent as `"5"`, as every form does,
+  passed `!=` and failed `==`. An object given for the id now works, as in lists.
 - `make_obj_from_data` ignores generic foreign keys and generic relations; it used
   to raise on them.
 - A null foreign key on a record loaded from the database is not read again.

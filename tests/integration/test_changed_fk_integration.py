@@ -214,6 +214,40 @@ def test_create(teams, user, monkeypatch, format):
         assert view(request).status_code == status, data
 
 
+@pytest.mark.parametrize("cast", [int, str])
+@pytest.mark.parametrize("format", ["json", "multipart"])
+@pytest.mark.parametrize("operator, statuses", [("==", (201, 403)), ("!=", (403, 201))])
+@pytest.mark.parametrize("in_query", [False, True])
+def test_create_compares_ids_not_their_text(
+    teams, user, monkeypatch, cast, format, operator, statuses, in_query
+):
+    home, granted, _ = teams
+    needed = "_context.home" if in_query else home.pk  # text in a query
+    policy = p([], obj_filter=("team_id", operator, needed))
+    policies = {"global": {"create": ALLOW_ALL}, "object": {"create": policy}}
+    monkeypatch.setattr(MoveItem, "get_policies", lambda: policies)
+    view = MoveItemViewSet.as_view({"post": "create"}, perform_create=lambda s: None)
+    for team, status in zip((home, granted), statuses):
+        data = {"team_id": cast(team.pk)}
+        request = APIRequestFactory().post(f"/x/?home={home.pk}", data, format)
+        force_authenticate(request, user)
+        assert view(request).status_code == status
+
+
+@pytest.mark.parametrize("operator, mine, theirs", [("==", 200, 404), ("!=", 404, 200)])
+def test_obj_filter_takes_an_object_for_its_id(
+    teams, item, user, send, monkeypatch, operator, mine, theirs
+):
+    policy = p([], obj_filter=("user_id", operator, "_context.request.user"))
+    policies = {"partial_update": policy, "retrieve": policy}
+    policies = {"global": dict.fromkeys(policies, ALLOW_ALL), "object": policies}
+    monkeypatch.setattr(MoveItem, "get_policies", lambda: policies)
+    other = get_user_model().objects.create_user("other")
+    for owner, status in [(user, mine), (other, theirs)]:
+        MoveItem.objects.filter(pk=item.pk).update(user=owner)
+        assert send({"name": "new"}) == status
+
+
 def test_list_body_is_left_to_the_serializer(send):
     assert send([{"team_id": 1}]) == 400
 
