@@ -4,6 +4,8 @@ Tests for the LazyModelResolverMixin functionality.
 
 from unittest import mock
 
+from django.contrib.contenttypes.fields import GenericForeignKey, GenericRelation
+from django.contrib.contenttypes.models import ContentType
 from django.db import models
 from django.test import TestCase
 
@@ -159,3 +161,18 @@ class LazyModelResolverMixinTest(TestCase):
         """Test get_unretrieved with an invalid attribute chain."""
         with self.assertRaises(AttributeError):
             self.question.get_unretrieved("nonexistent_field")
+
+
+class Tagged(LazyModelResolverMixin, models.Model):
+    content_type = models.ForeignKey(ContentType, on_delete=models.CASCADE)
+    object_id = models.IntegerField()
+    content_object = GenericForeignKey()
+    tags = GenericRelation("test_app.Tagged")
+
+    class Meta:
+        app_label = "test_app"
+
+
+def test_make_obj_from_data_ignores_generic_relations():
+    data = {"object_id": 1, "content_object": {"id": 1}, "tags": [1]}
+    assert Tagged.make_obj_from_data(data).object_id == 1

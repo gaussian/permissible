@@ -11,6 +11,12 @@ class BasePermDefObj(ShortPermsMixin, LazyModelResolverMixin):
 
 
 class BasePermDef:
+    obj_paths = ()
+
+    def iter_perm_defs(self):
+        """Yield myself so I act like a 1-element collection."""
+        yield self
+
     def check_global(
         self,
         obj_class: Type[BasePermDefObj],
