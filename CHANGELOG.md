@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.15.0
 
 - **Behavior change, edits that change a foreign key:** `PermissiblePerms` now
   checks a detail action on the record it would leave. If the body changes or clears
