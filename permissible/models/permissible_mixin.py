@@ -236,11 +236,11 @@ class PermissibleMixin(PolicyLooupMixin, BasePermDefObj):
                 f"(action '{action}') in `policies.ACTION_POLICIES`"
             )
 
-        # Check permissions on the object
+        # Check permissions on the object (`saved`: see `PermissiblePerms`)
         return perm_def.check_obj(
             obj=self,
             user=user,
-            context=context or {},
+            context={"saved": self, **(context or {})},
         )
 
     def get_domains(self, type: Optional[Type] = None):

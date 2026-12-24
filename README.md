@@ -229,6 +229,29 @@ shortcut. Also, `admin.PermissibleObjectAssignMixin` extends the
     `create`, `retrieve`, `update`, `partial_update`, `destroy`, and any others
     you want to define and check later (`list` uses `retrieve` permissions
     by default but can also define its own if needed)
+- With `PermissiblePerms`, an action on a record is checked on the record it would
+  leave: if the request body changes or clears a foreign key, the action's own object
+  policy must pass on the record as it is **and** as the body would make it, or the
+  request is refused. This holds for every detail action, custom ones too.
+  - The body is read by model field name (`team` or `team_id`), at its top level,
+    even where the serializer ignores the field. So do not let a policy pass on a
+    read-only foreign key alone: in `p([], obj_filter=("owner_id", ...)) | p(["change"], "team")`
+    a body can name the caller as `owner` to move the record to any team. For edits, `&`
+    that policy with `p([], obj_filter=("owner_id", "==", "_context.saved.owner_id"))`;
+    for create, leave the owner out of it.
+  - The body is applied to every object the view passes to `check_object_permissions`,
+    a related one too. To check a related object as it is, call
+    `related.has_object_permission(request.user, self.action, make_context_from_request(request))`
+    (from `permissible.utils.views`).
+  - Two different ids for one foreign key are refused with a 403, on create too.
+  - Clearing a foreign key fails a policy that needs the object it named, unless
+    that has `allow_blank=True`.
+  - A value that is not an id (a slug, a nested object) fails a policy that uses the
+    foreign key, on create too, even if it names the same object. The exception is a
+    text primary key: there any such value reads as the id of an object that does not
+    exist, which passes with `allow_blank=True` or a `!=` filter. Use neither if the
+    serializer accepts anything but ids.
+  - A JSON field is checked like a foreign key if the policy's `obj_path` runs into it.
 - See below for `PermDef` explanation
 
 
@@ -251,14 +274,24 @@ shortcut. Also, `admin.PermissibleObjectAssignMixin` extends the
           checked, even if it names no object: precedence, not OR. E.g.
           `p(["view"], ("meta.execution.root", "batch.root"), model_label="app.Root")`
     - `allow_blank`: If `True`, the check passes when `obj_path` (through the object,
-      not `_context`) names no object: no value, a value that is no id, or the id of
-      an object that no longer exists. This holds for single objects and in lists (`PermissibleFilter`).
+      not `_context`) names no object: no value, a JSON value that is no id, or the id of
+      an object that no longer exists. This holds for single objects and in lists
+      (`PermissibleFilter`). A foreign key given a value that is no id fails, except
+      where ids are text.
     - `global_condition_checker`: An ADDITIONAL check, on top of the usual
       permissions-checking (`user.has_perms`). Is passed the user instance and the
       context object (by default, the values inside the `request` object)
     - `obj_filter`: A tuple of `(attr, operator, needed_value)` to further check the
       object - e.g. `("is_public", "==", True)`. For `PermissibleFilter`, this is
       also used to filter the queryset down to permitted objects.
+        - `needed_value` may be a path into the context. `_context.saved` is the
+          record before the action, so a policy can ask for a permission only when a
+          foreign key changes (a request cannot supply `saved`):
+          `p([], obj_filter=("team_id", "==", "_context.saved.team_id")) | p(["add_on"], "team")`.
+          Alone this lets anyone make an edit that keeps the team: `&` it with the
+          permission that every edit needs.
+        - Use `_context.saved` for actions on a saved record only. On create it is the
+          new object itself, so the filter above always passes; lists have no `saved`.
     - `model_label`: A fully qualified model label to use a different model class
       for checks. Required if the `obj_path` points to the context
       (e.g. `obj_path="_context.team_id"`, to check permissions based on what is

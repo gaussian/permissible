@@ -387,7 +387,7 @@ def test_malformed_fk_id(user, allow_blank, junk):
         p(["view"], "uuid_target.target", **kw),
     ]
     for perm in perms:
-        assert perm.check_obj(obj, user) == allow_blank, perm
+        assert not perm.check_obj(obj, user), perm  # a slug may be behind it
 
 
 def test_json_path_through_a_missing_fk(user):
@@ -403,9 +403,11 @@ def test_json_path_through_a_missing_fk(user):
 def test_json_path_on_an_object_built_from_its_id(targets, user):
     granted, other, _ = targets
     batch = PathBatch.objects.create(meta={"root": other})
-    item = PathItem.objects.create(name="i", meta={"root": other}, batch=batch)
+    item = PathItem.objects.create(
+        name="i", meta={"root": other}, batch=batch, target_id=other
+    )
     (obj,) = PathItem.make_objs_from_data([{"id": item.pk}])
-    for path in ("meta.root", "batch.meta.root"):
+    for path in ("meta.root", "batch.meta.root", "target"):
         perm = p(["view"], path, model_label=TARGET, allow_blank=True)
         assert not perm.check_obj(obj, user)
     assert p(["view"], "meta.root", model_label=TARGET).check_obj(

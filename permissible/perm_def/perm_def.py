@@ -10,11 +10,14 @@ from typing import Any, Type, Optional, Callable, Sequence, Union
 from django.apps import apps
 from django.contrib.auth.models import PermissionsMixin
 from django.core.exceptions import ObjectDoesNotExist, ValidationError
-from django.db.models import Exists, F, OuterRef, Q, TextField, Value
+from django.db.models import Exists, F, Model, OuterRef, Q, TextField, Value
 from django.db.models.fields.json import KeyTextTransform
 from django.db.models.functions import Cast, Coalesce
 
 from .base import BasePermDefObj, BasePermDef
+
+# What Django raises for a value that is no id (OverflowError: infinity)
+NOT_AN_ID = (OverflowError, TypeError, ValueError, ValidationError)
 
 logger = logging.getLogger(__name__)
 
@@ -167,9 +170,9 @@ class PermDef(BasePermDef):
             obj_class = apps.get_model(self.model_label)
             try:
                 obj = obj_class.objects.get(pk=obj_pk)
-            except obj_class.DoesNotExist:
+            except (ObjectDoesNotExist, *NOT_AN_ID):
                 logger.debug(
-                    "Permission check failed: %s object with PK %s does not exist",
+                    "Permission check failed: no %s object with PK %s",
                     obj_class.__name__,
                     obj_pk,
                 )
@@ -177,7 +180,10 @@ class PermDef(BasePermDef):
 
         # ...or get by following the attribute path from the input object
         elif self.obj_path:
-            obj = self._find_obj(obj)
+            try:
+                obj = self._find_obj(obj)
+            except NOT_AN_ID:
+                return False  # not an id, but a serializer may take it (a slug)
 
         # No object was discovered (i.e. via obj_path or context), which means
         # no more checks are possible. The question is whether to allow or deny...
@@ -298,10 +304,11 @@ class PermDef(BasePermDef):
         return target
 
     def _find_obj(self, obj: BasePermDefObj) -> Optional[BasePermDefObj]:
-        """The object the first path with a value names. None if that value is no id,
-        or if the object is gone (with allow_blank)."""
+        """The object the first path with a value names. None if a JSON value is no
+        id, or if the object is gone (with allow_blank). A foreign key that is no id
+        raises."""
         target = self._get_obj_class(obj.__class__)
-        with suppress(TypeError, ValueError, ObjectDoesNotExist, ValidationError):
+        with suppress(ObjectDoesNotExist):
             pks = (self._read_pk(obj, path, target) for path in self.obj_paths)
             pk = next((pk for pk in pks if pk is not None), None)
             found = target.objects.filter(pk=pk)  # raises if pk is no id
@@ -318,7 +325,9 @@ class PermDef(BasePermDef):
             return getattr(obj.get_unretrieved(path), "pk", None)
         keys, value, at = path.split("."), obj, chain["json_at"]
         unset = not getattr(obj, obj._meta.get_field(keys[0]).attname)
-        if unset and obj.pk is not None:  # built from its id: read the row, as FKs do
+        # built from its id, not from the database: read the row, as FKs do
+        loaded = obj._state.db and not obj._state.adding
+        if unset and obj.pk is not None and not loaded:
             rows = obj.__class__.objects.filter(pk=obj.pk)
             value = rows.values_list("__".join(keys[: at + 1]), flat=True).first()
         else:
@@ -326,10 +335,11 @@ class PermDef(BasePermDef):
                 value = getattr(value, key, None)
         for key in keys[at + 1 :]:  # keys in its value
             value = value.get(key) if isinstance(value, dict) else None
-        pk = target._meta.pk.to_python(value)  # None stays None
-        if str(pk) != str(value):  # lists match the id's exact text
-            raise ValidationError(f"{value!r} is not an id")
-        return pk
+        with suppress(OverflowError, ValidationError):
+            pk = target._meta.pk.to_python(value)  # None stays None
+            if str(pk) == str(value):  # lists match the id's exact text
+                return pk
+        raise ObjectDoesNotExist(f"{value!r} is not an id")
 
     def _alias_obj_pk(self, queryset, target):
         """(queryset, lookup of each row's `target` id, what it matches on `target`).
@@ -354,11 +364,31 @@ class PermDef(BasePermDef):
     ):
         if self.obj_filter:
             obj_attr, operator, _ = self.obj_filter
-            needed_value = self._get_needed_value_for_obj_filter(context)
             obj_attr_chain = obj_attr.split(".")
             current_value = obj
-            for attr in obj_attr_chain:
-                current_value = getattr(current_value, attr)
+            try:
+                needed_value = self._get_needed_value_for_obj_filter(context)
+                for attr in obj_attr_chain:
+                    if current_value is None:  # a null foreign key
+                        return False
+                    holder = current_value
+                    current_value = getattr(holder, attr)
+                field = None
+                if isinstance(holder, Model):
+                    fields = {f.attname: f for f in holder._meta.concrete_fields}
+                    field = holder._meta.pk if attr == "pk" else fields.get(attr)
+                if field and (field.is_relation or field.primary_key):
+                    # An id, which a request may send as text. Raises if it is none
+                    field = getattr(field, "target_field", field)
+                    current_value = field.to_python(current_value or None)
+                    if isinstance(needed_value, Model):
+                        pk = needed_value.pk
+                        needed_value = getattr(needed_value, field.attname, pk)
+                    needed_value = field.to_python(needed_value)
+            except (ObjectDoesNotExist, *NOT_AN_ID):
+                return False  # a foreign key that names no object
+            if current_value is None and operator in (">", "<"):
+                return False  # as in lists
             if operator == "==":
                 if current_value != needed_value:
                     return False
@@ -497,10 +527,6 @@ class PermDef(BasePermDef):
 
         # Ryun checker function
         return self.global_condition_checker(user, context)
-
-    def iter_perm_defs(self):
-        """Yield myself so I acts like a 1-element collection."""
-        yield self
 
 
 # Shorthand alias for the class
